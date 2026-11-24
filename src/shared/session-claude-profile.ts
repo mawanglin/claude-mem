@@ -33,9 +33,17 @@ import type { ClaudeCredentialProfile } from './oauth-token.js';
  */
 export const CLAUDE_CONFIG_DIR_HEADER = 'x-claude-mem-claude-config-dir';
 
-/** The header value this process sends: its own CLAUDE_CONFIG_DIR, '' for the default profile. */
-export function ownClaudeConfigDirHeaderValue(): string {
-  return process.env.CLAUDE_CONFIG_DIR?.trim() ?? '';
+/**
+ * The header value this process sends: its own CLAUDE_CONFIG_DIR, '' for a
+ * Claude Code process on the default profile, or undefined when this is not a
+ * Claude Code hook (Codex and other hosts have no Claude account of their own,
+ * so their sessions keep the worker-wide account). Claude Code sets
+ * CLAUDE_PROJECT_DIR for every hook it runs.
+ */
+export function ownClaudeConfigDirHeaderValue(env: NodeJS.ProcessEnv = process.env): string | undefined {
+  const configDir = env.CLAUDE_CONFIG_DIR?.trim();
+  if (configDir) return configDir;
+  return env.CLAUDE_PROJECT_DIR || env.CLAUDECODE ? '' : undefined;
 }
 
 const storage = new AsyncLocalStorage<ClaudeCredentialProfile>();

@@ -582,10 +582,13 @@ export function workerHttpRequest(
   const baseInit: RequestInit = { method };
   // Fork (Cob): name this process's Claude account so the worker bills the
   // session's observer to it (session-claude-profile.ts). A caller's own value wins.
-  baseInit.headers = {
-    [CLAUDE_CONFIG_DIR_HEADER]: ownClaudeConfigDirHeaderValue(),
-    ...(options.headers ?? {}),
-  };
+  const claudeConfigDir = ownClaudeConfigDirHeaderValue();
+  if (claudeConfigDir !== undefined || options.headers) {
+    baseInit.headers = {
+      ...(claudeConfigDir !== undefined ? { [CLAUDE_CONFIG_DIR_HEADER]: claudeConfigDir } : {}),
+      ...(options.headers ?? {}),
+    };
+  }
   if (options.body) {
     baseInit.body = options.body;
   }

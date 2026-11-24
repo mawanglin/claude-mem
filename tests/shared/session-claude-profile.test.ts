@@ -92,10 +92,11 @@ describe('per-session Claude account', () => {
   });
 
   it('sends this process\'s own CLAUDE_CONFIG_DIR', () => {
-    process.env.CLAUDE_CONFIG_DIR = '/somewhere/.claude-work';
-    expect(ownClaudeConfigDirHeaderValue()).toBe('/somewhere/.claude-work');
-    delete process.env.CLAUDE_CONFIG_DIR;
-    expect(ownClaudeConfigDirHeaderValue()).toBe('');
+    expect(ownClaudeConfigDirHeaderValue({ CLAUDE_CONFIG_DIR: '/somewhere/.claude-work' })).toBe('/somewhere/.claude-work');
+    // A Claude Code hook on the default profile.
+    expect(ownClaudeConfigDirHeaderValue({ CLAUDE_PROJECT_DIR: '/repo' })).toBe('');
+    // Codex and other hosts name no Claude account: the worker-wide one applies.
+    expect(ownClaudeConfigDirHeaderValue({ CODEX_HOME: '/home/x/.codex' })).toBeUndefined();
   });
 
   it('resolves credentials, spawn env and quota key from the session account', () => {
