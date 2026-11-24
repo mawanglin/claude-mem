@@ -4505,6 +4505,17 @@ var init_env_sanitizer = __esm({
   }
 });
 
+// src/shared/session-claude-profile.ts
+import { AsyncLocalStorage } from "node:async_hooks";
+var storage;
+var init_session_claude_profile = __esm({
+  "src/shared/session-claude-profile.ts"() {
+    "use strict";
+    init_paths();
+    storage = new AsyncLocalStorage();
+  }
+});
+
 // src/shared/oauth-token.ts
 import { execFile } from "child_process";
 import { promisify } from "util";
@@ -4515,6 +4526,7 @@ var init_oauth_token = __esm({
     init_paths();
     init_SettingsDefaultsManager();
     init_logger();
+    init_session_claude_profile();
     execFileAsync = promisify(execFile);
   }
 });

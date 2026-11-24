@@ -129,7 +129,7 @@ function hydrateFromDisk(filePath: string = defaultCooldownFilePath()): void {
     if (!Array.isArray(parsed)) return;
     for (const entry of parsed as PersistedQuotaCooldown[]) {
       if (!entry || typeof entry.provider !== 'string' || typeof entry.armedAtMs !== 'number') continue;
-      cooldowns.set(entry.provider, {
+      cooldowns.set(cooldownKey(entry.provider, entry.profile), {
         provider: entry.provider,
         message: entry.message ?? 'Provider reported the inference allowance exhausted',
         ...(entry.window ? { window: entry.window } : {}),
@@ -303,7 +303,17 @@ export interface QuotaProbeAdmission {
   claimId: number | null;
 }
 
-const cooldowns = new Map<QuotaProvider, QuotaCooldownState>();
+/**
+ * Fork (Cob): 'claude' breakers are kept per account. Sessions of different
+ * Claude accounts run side by side in one worker (session-claude-profile.ts),
+ * so one account's spent allowance must not drop or overwrite another's. Every
+ * other provider has one account and keeps its plain key.
+ */
+const cooldowns = new Map<string, QuotaCooldownState>();
+
+function cooldownKey(provider: QuotaProvider | string, profile?: string): string {
+  return provider === 'claude' ? `claude#${profile ?? resolveClaudeProfile()}` : provider;
+}
 
 /**
  * Monotonic id for probe claims, only ever compared for equality. A claim's
@@ -371,7 +381,7 @@ function armCooldown(
     probeInFlightSinceMs: null,
     probeClaimId: null,
   };
-  cooldowns.set(armed.provider, state);
+  cooldowns.set(cooldownKey(armed.provider, state.profile), state);
   persistToDisk();
   syncObserverHealthQuotaCooldown();
   return state;
@@ -380,14 +390,14 @@ function armCooldown(
 /** Clear the breaker — call on any successful generation for that provider. */
 export function clearQuotaCooldown(provider: QuotaProvider): void {
   hydrateFromDisk();
-  cooldowns.delete(provider);
+  cooldowns.delete(cooldownKey(provider));
   persistToDisk();
   syncObserverHealthQuotaCooldown();
 }
 
 export function getQuotaCooldown(provider: QuotaProvider): QuotaCooldownState | null {
   hydrateFromDisk();
-  return cooldowns.get(provider) ?? null;
+  return cooldowns.get(cooldownKey(provider)) ?? null;
 }
 
 /**
@@ -405,7 +415,7 @@ export function isQuotaCooldownActive(
   cooldownMs?: number,
 ): boolean {
   hydrateFromDisk();
-  const state = cooldowns.get(provider);
+  const state = cooldowns.get(cooldownKey(provider));
   if (!state || !cooldownAppliesToCurrentAccount(state)) return false;
   return nowMs - state.armedAtMs < (cooldownMs ?? resolveQuotaCooldownMs(state.window));
 }
@@ -427,7 +437,7 @@ export function isQuotaCooldownHolding(
   nowMs: number = Date.now(),
 ): boolean {
   hydrateFromDisk();
-  const state = cooldowns.get(provider);
+  const state = cooldowns.get(cooldownKey(provider));
   if (!state || !cooldownAppliesToCurrentAccount(state)) return false;
   if (nowMs - state.armedAtMs < resolveQuotaCooldownMs(state.window)) return true;
   const inFlight = state.probeInFlightSinceMs;
@@ -456,7 +466,7 @@ export function tryAdmitQuotaProbe(
   // call in a fresh process finds an empty Map, admits, and takes no claim —
   // the herd returns at exactly the moment the breaker should be strongest.
   hydrateFromDisk();
-  let state = cooldowns.get(provider);
+  let state = cooldowns.get(cooldownKey(provider));
   // A breaker armed under another Claude account says nothing about the
   // account now selected: drop it and let this request through, instead of
   // pausing capture until that account resets. Switching back re-probes the
@@ -529,7 +539,7 @@ export function releaseQuotaProbe(provider: QuotaProvider, claimId: number | nul
   if (claimId === null) return;
   hydrateFromDisk();
 
-  const state = cooldowns.get(provider);
+  const state = cooldowns.get(cooldownKey(provider));
   if (state && state.probeClaimId === claimId) {
     state.probeInFlightSinceMs = null;
     state.probeClaimId = null;

@@ -14,11 +14,6 @@ import {
   setClaudeProfileResolverForTesting,
   QUOTA_COOLDOWN_FILENAME,
 } from '../../src/shared/quota-cooldown.js';
-import {
-  isObserverQuotaCooldownActive,
-  OBSERVER_HEALTH_FILENAME,
-  readObserverHealth,
-} from '../../src/shared/observer-health.js';
 import { paths, DEFAULT_CLAUDE_CONFIG_DIR } from '../../src/shared/paths.js';
 import { resetDependencyStatusesForTesting } from '../../src/shared/dependency-health.js';
 
@@ -42,13 +37,32 @@ describe('quota cooldown breaker — per-account claude profile', () => {
     resetQuotaCooldownsForTesting();
   });
 
-  it('drops a breaker armed under another profile and admits the new one', () => {
+  // Fork (Cob): sessions of several accounts run side by side, so another
+  // account's breaker is kept, not dropped, and still holds that account.
+  it('admits another profile while keeping the breaker of the one that is spent', () => {
     recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day');
     currentProfile = 'personal';
 
     expect(tryAdmitQuotaProbe('claude')).toEqual({ admitted: true, claimId: null });
     expect(getQuotaCooldown('claude')).toBeNull();
-    expect(isObserverQuotaCooldownActive(readObserverHealth(join(paths.dataDir(), OBSERVER_HEALTH_FILENAME)))).toBe(false);
+
+    currentProfile = 'work';
+    expect(getQuotaCooldown('claude')?.profile).toBe('work');
+    expect(tryAdmitQuotaProbe('claude').admitted).toBe(false);
+  });
+
+  it('keeps one breaker per spent profile', () => {
+    recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day');
+    currentProfile = 'personal';
+    recordQuotaExhausted('claude', 'Five-hour limit reached', 'five_hour');
+
+    const ledger = JSON.parse(readFileSync(ledgerPath(), 'utf-8')) as Array<{ profile?: string }>;
+    expect(ledger.map(row => row.profile).sort()).toEqual(['personal', 'work']);
+    expect(tryAdmitQuotaProbe('claude').admitted).toBe(false);
+    currentProfile = 'work';
+    expect(tryAdmitQuotaProbe('claude').admitted).toBe(false);
+    currentProfile = 'other';
+    expect(tryAdmitQuotaProbe('claude')).toEqual({ admitted: true, claimId: null });
   });
 
   it('re-arms for the new profile if it is exhausted too', () => {
@@ -99,8 +113,10 @@ describe('quota cooldown breaker — per-account claude profile', () => {
     currentProfile = 'personal';
     recordQuotaExhausted('claude', 'Weekly limit reached', 'seven_day', undefined, 'work');
 
-    expect(getQuotaCooldown('claude')?.profile).toBe('work');
+    expect(getQuotaCooldown('claude')).toBeNull();
     expect(tryAdmitQuotaProbe('claude')).toEqual({ admitted: true, claimId: null });
+    currentProfile = 'work';
+    expect(getQuotaCooldown('claude')?.profile).toBe('work');
   });
 
   /**
@@ -151,8 +167,10 @@ describe('quota cooldown breaker — per-account claude profile', () => {
       session.abortReason = 'quota:seven_day';
     });
 
-    expect(getQuotaCooldown('claude')?.profile).toBe('work');
+    // The run ended with 'personal' selected: it is not held by work's breaker.
     expect(tryAdmitQuotaProbe('claude').admitted).toBe(true);
+    currentProfile = 'work';
+    expect(getQuotaCooldown('claude')?.profile).toBe('work');
   });
 
   it.each([
@@ -164,6 +182,7 @@ describe('quota cooldown breaker — per-account claude profile', () => {
       throw new ClassifiedProviderError('Refused by the provider', { kind, cause: null });
     });
 
+    currentProfile = 'work';
     expect(getQuotaCooldown('claude')?.profile).toBe('work');
     expect(getQuotaCooldown('claude')?.cause).toBe(cause);
   });

@@ -18,6 +18,7 @@ import { join } from 'path';
 import { paths, CLAUDE_CONFIG_DIR, DEFAULT_CLAUDE_CONFIG_DIR, expandTilde } from './paths.js';
 import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
 import { logger } from '../utils/logger.js';
+import { currentSessionClaudeProfile } from './session-claude-profile.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -118,6 +119,12 @@ export interface ClaudeCredentialProfile {
  * disagree about which credential the child will look for.
  */
 export function resolveClaudeCredentialProfile(settingValue?: string): ClaudeCredentialProfile {
+  // Fork (Cob): with no explicit setting, a session generator uses the account
+  // of the Claude Code process that captured it (session-claude-profile.ts).
+  if (!settingValue?.trim()) {
+    const sessionProfile = currentSessionClaudeProfile();
+    if (sessionProfile) return { ...sessionProfile };
+  }
   const configDir = resolveEffectiveClaudeConfigDir(settingValue);
   const explicitConfigDir = settingValue?.trim()
     ? configDir !== DEFAULT_CLAUDE_CONFIG_DIR

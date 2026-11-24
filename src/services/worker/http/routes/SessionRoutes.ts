@@ -57,6 +57,12 @@ import { isClassified, type ClassifiedProviderError } from '../../provider-error
 import { classifyClaudeError } from '../../ClaudeProvider.js';
 import { isSessionParkedForSlot } from '../../../../supervisor/process-registry.js';
 import {
+  CLAUDE_CONFIG_DIR_HEADER,
+  noteSessionClaudeProfile,
+  runWithSessionClaudeProfile,
+  sessionClaudeProfileFor,
+} from '../../../../shared/session-claude-profile.js';
+import {
   canAttemptClaudeCliSelfHeal,
   recordClaudeCliSelfHealAttempt,
   clearClaudeCliSelfHealAttempts,
@@ -243,7 +249,12 @@ export class SessionRoutes extends BaseRouteHandler {
     // caller (the caller of ensureGeneratorRunning gets back `tail`).
     const tail: Promise<void> = priorTail
       .catch(() => {})
-      .then(() => this.ensureGeneratorRunningLocked(sessionDbId, source));
+      // Fork (Cob): the whole admission + spawn path runs under the account of
+      // the Claude Code process that captured this session.
+      .then(() => runWithSessionClaudeProfile(
+        sessionClaudeProfileFor(this.sessionManager.getSession(sessionDbId)?.contentSessionId),
+        () => this.ensureGeneratorRunningLocked(sessionDbId, source),
+      ));
 
     this.ensureGeneratorLocks.set(sessionDbId, tail);
 
@@ -760,6 +771,7 @@ export class SessionRoutes extends BaseRouteHandler {
       orSessionId,
     } = req.body;
     const platformSource = this.getPlatformSourceFromRequest(req);
+    noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
 
     const result = await ingestObservation({
       contentSessionId,
@@ -796,6 +808,7 @@ export class SessionRoutes extends BaseRouteHandler {
 
   private handleSummarizeByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId, last_assistant_message, agentId, observedModel, observedBilling, cwd } = req.body;
+    noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
     const outcome = await ingestSummarize({
       contentSessionId,
       platformSource: this.getPlatformSourceFromRequest(req),
@@ -838,6 +851,7 @@ export class SessionRoutes extends BaseRouteHandler {
 
   private handleSessionInitByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId } = req.body;
+    noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
 
     const rawPrompt = typeof req.body.prompt === 'string' ? req.body.prompt : undefined;
     const platformSource = this.getPlatformSourceFromRequest(req);

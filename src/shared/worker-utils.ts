@@ -32,6 +32,7 @@ import { sanitizeEnv } from "../supervisor/env-sanitizer.js";
 import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
+import { CLAUDE_CONFIG_DIR_HEADER, ownClaudeConfigDirHeaderValue } from "./session-claude-profile.js";
 
 function readTimeoutEnv(
   envName: string,
@@ -579,9 +580,12 @@ export function workerHttpRequest(
 
   const url = buildWorkerUrl(apiPath);
   const baseInit: RequestInit = { method };
-  if (options.headers) {
-    baseInit.headers = options.headers;
-  }
+  // Fork (Cob): name this process's Claude account so the worker bills the
+  // session's observer to it (session-claude-profile.ts). A caller's own value wins.
+  baseInit.headers = {
+    [CLAUDE_CONFIG_DIR_HEADER]: ownClaudeConfigDirHeaderValue(),
+    ...(options.headers ?? {}),
+  };
   if (options.body) {
     baseInit.body = options.body;
   }
