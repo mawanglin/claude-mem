@@ -4,7 +4,7 @@ import { createHash } from 'crypto';
 import { DatabaseManager } from './DatabaseManager.js';
 import { SessionManager } from './SessionManager.js';
 import { logger } from '../../utils/logger.js';
-import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
 import {
   buildInitPrompt,
@@ -20,7 +20,7 @@ import { ModeManager } from '../domain/ModeManager.js';
 import type { ModeConfig } from '../domain/types.js';
 import { resolveSummaryTierModel } from './model-aliases.js';
 import { accumulateObserverUsage, observerUsageLogFields } from './observer-usage.js';
-import { DEADLINE_EXCEEDED_CODE, PAID_SEND_BUDGET_EXHAUSTED_CODE, isClassified, paidSendOutcomeOf, type ClassifiedProviderError } from './provider-errors.js';
+import { DEADLINE_EXCEEDED_CODE, DEFAULT_MODEL_DISABLED_CODE, HOST_MODEL_NOT_SERVED_CODE, OWN_MODEL_NOT_SERVED_CODE, PAID_SEND_BUDGET_EXHAUSTED_CODE, SESSION_ENDPOINT_REFUSED_CODE, isClassified, paidSendOutcomeOf, type ClassifiedProviderError } from './provider-errors.js';
 import { paidSendBudgetForClaimedBatch, type PaidSendBudget } from './paid-send-budget.js';
 import {
   shouldRecycleConversation,
@@ -31,7 +31,7 @@ import {
 import { resolveContextWindowTokens, observationFieldMaxChars, resolveObserverMaxOutputTokens } from './context-window.js';
 import { recycleObserverConversation, loadSessionStartContext, openObserverGeneration, observesBarePrompts } from './session/recycle-conversation.js';
 import { optimizeObservationFields, buildFieldCompressionPrompt, type CompressedField } from './field-optimizer.js';
-import { resolveFieldOptimizeTimeoutMs } from './retry.js';
+import { resolveFieldCondenseEnabled, resolveFieldOptimizeTimeoutMs } from './retry.js';
 import { buildTelegramWrapupPrompt, type TelegramWrapupFormatterInput } from '../integrations/TelegramWrapupNotifier.js';
 import { freezeResponseMedia, type PreparedTurnMedia, type TurnImageRequest } from '../media/inference.js';
 import { isObserverCaptureEnabled } from '../../shared/observer-capture.js';
@@ -54,6 +54,8 @@ export interface ProviderQueryResult {
   tokensUsed?: number;
   inputTokens?: number;
   outputTokens?: number;
+  cachedInputTokens?: number;
+  cacheWriteInputTokens?: number;
   /** Real provider-reported spend in USD (only some gateways report it). */
   costUsd?: number;
   /** The model that actually served the request, when reported. */
@@ -130,7 +132,7 @@ const EMPTY_HISTORY_FALLBACK = '(context unavailable)';
  * resolution, request shape, token estimation, usage/cost reporting) are
  * supplied by abstract members.
  */
-export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string; model: string; plainText?: boolean }> {
+export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string; model: string; plainText?: boolean; summaryModel?: string }> {
   protected dbManager: DatabaseManager;
   protected sessionManager: SessionManager;
 
@@ -154,6 +156,21 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
   /** Resolve API key, model, and any per-provider request parameters. */
   protected abstract getConfig(): TConfig;
 
+  /**
+   * Resolve the config for one live session. The default is the provider's
+   * global config; a provider may narrow it with per-session state (e.g. the
+   * endpoint-ready observer model id Task 4 parks on the session).
+   *
+   * The optional host context lets a provider resolve per-project model
+   * settings for observation and summary turns without changing init or
+   * availability resolution.
+   */
+  protected configForSession(session: ActiveSession, host?: { cwd?: string }): TConfig {
+    void session;
+    void host;
+    return this.getConfig();
+  }
+
   /** Throw a provider-specific "API key not configured" error. */
   protected abstract missingApiKeyError(): Error;
 
@@ -168,6 +185,16 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
    */
   protected requiresApiKey(_config: TConfig): boolean {
     return true;
+  }
+
+  /**
+   * A provider whose pinned config cannot serve an init request while a later
+   * turn may resolve one returns true here. The init prompt still seeds the
+   * generation; only the doomed request is skipped. Default false keeps every
+   * other provider's init exactly as it was.
+   */
+  protected deferInitRequest(_config: TConfig): boolean {
+    return false;
   }
 
   /**
@@ -249,6 +276,15 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     return resolveObserverMaxOutputTokens();
   }
 
+  /**
+   * The model a summary-tier turn pays for. A provider whose endpoint has
+   * already refused an id can narrow the choice; `model-aliases` keeps the one
+   * precedence rule for everyone else.
+   */
+  protected resolveSummaryModel(config: TConfig, settings: SettingsDefaults): string {
+    return resolveSummaryTierModel(config.model, settings, config.summaryModel);
+  }
+
   /** Format a stored summary through this provider's normal summary-model query path. */
   async formatTelegramWrapup(
     input: TelegramWrapupFormatterInput,
@@ -259,7 +295,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       throw this.missingApiKeyError();
     }
     const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const model = resolveSummaryTierModel(activeModelId ?? config.model, settings);
+    const model = this.resolveSummaryModel({ ...config, model: activeModelId ?? config.model }, settings);
     const summaryConfig = { ...config, model, plainText: true };
     const result = await this.query(
       [{ role: 'user', content: buildTelegramWrapupPrompt(input.summaryText) }],
@@ -371,19 +407,21 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
 
   /**
    * Character budget for one observer generation: operator-overridable (#3800)
-   * and never more than half this generation's model window (#3625).
+   * and never more than half this generation's model window (#3625). A caller
+   * that will pay with a different model (summary tier) passes that model's
+   * window explicitly instead of the session's observation-model window.
    */
-  protected conversationMaxChars(session: ActiveSession): number {
+  protected conversationMaxChars(session: ActiveSession, windowTokens?: number): number {
     return windowAwareConversationMaxChars(
       resolveConversationMaxChars(
         SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_OBSERVER_MAX_CONVERSATION_CHARS
       ),
-      session.observerContextWindowTokens,
+      windowTokens ?? session.observerContextWindowTokens,
     );
   }
 
   async startSession(session: ActiveSession, worker?: WorkerRef): Promise<void> {
-    const config = this.getConfig();
+    const config = this.configForSession(session);
     const { apiKey, model } = config;
     session.lastModelId = model;
     this.prepareSessionExtras(session, config);
@@ -435,7 +473,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     // By default the init prompt is not a request of its own: it stays the
     // generation's opening user turn, and the first observation or summary
     // request carries it (consecutive user turns merge on the wire).
-    if (observesBarePrompts()) {
+    if (observesBarePrompts() && !this.deferInitRequest(config)) {
       if (await this.stopIfCaptureDisabled(session)) return;
       try {
         session.lastPromptSentAt = Date.now();
@@ -458,7 +496,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     }
 
     try {
-      await this.runMessageLoop(session, worker, config, mode);
+      await this.runMessageLoop(session, worker, mode);
     } catch (error: unknown) {
       if (await this.recycleOnContextOverflow(error, session, worker)) return;
       if (isClassified(error)) {
@@ -483,10 +521,14 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
   private async runMessageLoop(
     session: ActiveSession,
     worker: WorkerRef | undefined,
-    config: TConfig,
     mode: ModeConfig
   ): Promise<void> {
     let lastCwd: string | undefined;
+    // Budgets are resolved once at generation start, but a session can pick a
+    // different model between two queued turns. Track the model they were
+    // resolved for so a switch to a smaller window shrinks the field caps and
+    // the retire threshold before the next request is built.
+    let budgetModel: string | undefined = session.lastModelId;
 
     for await (const message of this.sessionManager.getMessageIterator(session.sessionDbId)) {
       session.pendingAgentId = message.agentId ?? null;
@@ -496,11 +538,37 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
         lastCwd = message.cwd;
       }
       const originalTimestamp = session.earliestPendingTimestamp;
+      // Resolve the config for THIS turn, with the live working directory so
+      // host/project model resolution applies only to observation and summary
+      // turns. The init config and session.lastModelId stay pinned to
+      // startSession. Resolving per message also lets a model selected in the
+      // host session between two queued inputs reach the second request.
+      // Synchronous and side-effect free — the buffer, paid-send budget, dedup
+      // and generator lifecycle are untouched.
+      const observationConfig = this.configForSession(session, { cwd: lastCwd });
+      // Re-apply the per-session extras (Codex: abort signal + sessionDbId) to
+      // THIS turn's freshly resolved config. getConfig() returns a new object,
+      // so without this the observation/summary request loses cancellation and
+      // per-session fault accounting even though startSession prepared its own
+      // config. Idempotent for providers whose hook only sets endpointClass.
+      this.prepareSessionExtras(session, observationConfig);
+
+      if (observationConfig.model !== budgetModel) {
+        session.observerContextWindowTokens = await this.resolveContextWindow(observationConfig);
+        session.abortController.signal.throwIfAborted();
+        budgetModel = observationConfig.model;
+        // Wrap-ups, session status and error/cancellation records read
+        // lastModelId rather than the per-turn config. Keep them on the
+        // model that actually serves this turn so a switch is not billed
+        // (or logged) under the previous one. The host-resolved config is
+        // the one that serves the turn, so it drives all three values.
+        session.lastModelId = observationConfig.model || session.lastModelId;
+      }
 
       if (message.type === 'observation') {
-        if (!(await this.processObservationMessage(session, message, worker, config, originalTimestamp, lastCwd))) return;
+        if (!(await this.processObservationMessage(session, message, worker, observationConfig, originalTimestamp, lastCwd))) return;
       } else if (message.type === 'summarize') {
-        if (!(await this.processSummaryMessage(session, message, worker, config, mode, originalTimestamp, lastCwd))) return;
+        if (!(await this.processSummaryMessage(session, message, worker, observationConfig, mode, originalTimestamp, lastCwd))) return;
       }
     }
   }
@@ -588,6 +656,7 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       resolveFieldOptimizeTimeoutMs,
       session.observerContextWindowTokens,
       () => this.fieldCompressionMaxOutputTokens(),
+      resolveFieldCondenseEnabled,
     );
     // A cancelled field pass falls back to its raw value. Its ended session
     // must not turn that fallback into another paid observation request.
@@ -682,6 +751,36 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
     if (!session.memorySessionId) {
       throw new Error('Cannot process summary: memorySessionId not yet captured. This session may need to be reinitialized.');
     }
+
+    // Resolve the paying model FIRST: tier routing (and the host's smallModel)
+    // can pick a summary window narrower than the observation one.
+    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
+    const summaryModel = this.resolveSummaryModel(config, settings);
+    const summaryConfig = summaryModel === config.model ? config : { ...config, model: summaryModel, summaryTurn: true as const };
+    if (summaryConfig !== config) {
+      logger.debug('SESSION', 'Tier routing: summary model', {
+        sessionId: session.sessionDbId, model: summaryModel
+      });
+    }
+
+    // Same pre-send ceiling as observations, measured against the window of
+    // the model that will actually pay for this summary. A session that
+    // switches to a smaller model can already hold a history that fit the old
+    // window; the summary must not be paid for before the generation is
+    // retired and its work returns through the normal live handoff.
+    const summaryWindowTokens = await this.resolveContextWindow(summaryConfig);
+    session.abortController.signal.throwIfAborted();
+    if (shouldRecycleConversation(session.conversationHistory, this.conversationMaxChars(session, summaryWindowTokens), session.lastContextTokens)) {
+      await recycleObserverConversation(
+        session,
+        this.sessionManager,
+        worker,
+        'budget',
+        describeGenerationUsage(session.conversationHistory, session.lastContextTokens),
+      );
+      return true;
+    }
+
     const summaryPrompt = buildSummaryPrompt({
       id: session.sessionDbId,
       memory_session_id: session.memorySessionId,
@@ -698,14 +797,6 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
 
     session.lastPromptSentAt = Date.now();
     session.lastGeneratorSource = 'summarize';
-    const settings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH);
-    const summaryModel = resolveSummaryTierModel(config.model, settings);
-    const summaryConfig = summaryModel === config.model ? config : { ...config, model: summaryModel };
-    if (summaryConfig !== config) {
-      logger.debug('SESSION', 'Tier routing: summary model', {
-        sessionId: session.sessionDbId, model: summaryModel
-      });
-    }
     const summaryResponse = await this.queryObserverTurn(session, summaryConfig, paidSendBudgetForClaimedBatch(session), 'summary');
 
     accumulateObserverUsage(session, summaryResponse);
@@ -832,6 +923,20 @@ export abstract class OpenAICompatibleProvider<TConfig extends { apiKey: string;
       // credentials that are fixed by /login are no more fatal than a 429.
       case 'auth_invalid':
         return `auth:${error.kind}`;
+      // An endpoint that does not serve a model id — host-chosen or our own —
+      // must discard its pending inputs like any auth stop, but it is not a
+      // refused credential: the `auth` category makes the exit discard without
+      // arming GeneratorRunner's auth_invalid cooldown (which would stop the
+      // configured model too). A deliberately disabled default stops the same
+      // way: no request, no key to rotate, no later paid rescue. A refusal
+      // from a session's mapped endpoint discards the same way without arming
+      // the provider-wide auth or quota breaker. All four codes share the one
+      // reason; no new status.
+      case 'unrecoverable':
+        return error.code === HOST_MODEL_NOT_SERVED_CODE || error.code === OWN_MODEL_NOT_SERVED_CODE
+          || error.code === DEFAULT_MODEL_DISABLED_CODE || error.code === SESSION_ENDPOINT_REFUSED_CODE
+          ? 'auth:host_model_not_served'
+          : null;
       // A timeout or network fault that outlived the retry policy. Finalizing
       // would turn it into permanent data loss — the same reasoning as the
       // observer-text transport path in ResponseProcessor (#3752). Our own

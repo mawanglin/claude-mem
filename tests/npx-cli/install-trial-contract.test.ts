@@ -25,7 +25,7 @@ const loginClaim = `/api/pro/trial/claim?pairing=${pairingId}&login_only=1`;
 const authorizationUrl = `https://cmem.ai/login?next=${encodeURIComponent(loginClaim)}`;
 const checkoutUrl = `https://cmem.ai/api/pro/trial/claim?pairing=${pairingId}&trial=7`;
 
-function runCompletedPairingChild(body: Record<string, unknown>, initialSettings?: Record<string, string>, cloudSyncOffer?: SetupCloudSyncOffer): {
+function runCompletedPairingChild(body: Record<string, unknown>, initialSettings?: Record<string, string>, cloudSyncOffer?: SetupCloudSyncOffer, shareWorkView?: true, env?: Record<string, string>): {
   output: string;
   settings: Record<string, string>;
   settingsMode: number;
@@ -47,6 +47,7 @@ function runCompletedPairingChild(body: Record<string, unknown>, initialSettings
         authorizationUrl: 'https://cmem.ai/login',
         checkoutUrl: 'https://cmem.ai/api/pro/trial/claim?pairing=test&trial=7',
         cloudSyncOffer: ${JSON.stringify(cloudSyncOffer)},
+        shareWorkView: ${JSON.stringify(shareWorkView)},
       };
       const result = await completeInstallerOAuthLogin(pairing, 'test-version');
       console.log('__PAIRING_RESULT__=' + JSON.stringify({ plan: pairing.delivered?.plan, ready: result }));
@@ -57,6 +58,7 @@ function runCompletedPairingChild(body: Record<string, unknown>, initialSettings
         ...process.env,
         CLAUDE_MEM_DATA_DIR: dataDir,
         CLAUDE_MEM_TELEMETRY: '0',
+        ...env,
       },
       stdout: 'pipe',
       stderr: 'pipe',
@@ -132,6 +134,38 @@ describe('standalone Cloud Sync installer contract', () => {
     expect(parseInstallerOAuthStartBody(validStartBody)?.checkoutUrl).toBe(checkoutUrl);
   });
 
+  it('enables the board only for an explicitly selected and approved compatible Cloud Sync device', () => {
+    const ready = { status: 'ready', user_id: 'fixture-owner', setup_token: 'fixture-setup-token', plan: 'cloud_sync', hub_url: 'https://sync.cmem.ai' };
+    const flag = 'CLAUDE_MEM_WORK_VIEW_SHARED_STATE';
+    const offer = 'cloud_sync_monthly';
+    expect(runCompletedPairingChild(ready, {}, offer, true).settings[flag]).toBe('true');
+    expect(runCompletedPairingChild(ready, { [flag]: '' }, offer, true).settings[flag]).toBe('true');
+    expect(runCompletedPairingChild(ready, { [flag]: 'false' }, offer, true).settings[flag]).toBe('false');
+    expect(runCompletedPairingChild(ready, {}, offer, true, { [flag]: 'false' }).settings[flag]).toBeUndefined();
+    expect(runCompletedPairingChild(ready, {}, offer).settings[flag]).toBeUndefined();
+    expect(runCompletedPairingChild(ready, {}, undefined, true).settings[flag]).toBeUndefined();
+    expect(runCompletedPairingChild({ ...ready, hub_url: 'https://custom-hub.test' }, {}, offer, true).settings[flag]).toBeUndefined();
+    expect(runCompletedPairingChild(ready, {}, offer, true, { CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://custom-hub.test' }).settings[flag]).toBeUndefined();
+  });
+
+  it('enables the selected board when a Pro, trial or TeamBrain seat account answers a Cloud-only pairing', () => {
+    const flag = 'CLAUDE_MEM_WORK_VIEW_SHARED_STATE';
+    const offer = 'cloud_sync_monthly';
+    for (const plan of ['pro', 'trial', 'teambrain_seat']) {
+      const ready = { status: 'ready', user_id: 'fixture-owner', setup_token: 'fixture-setup-token', plan, hub_url: 'https://sync.cmem.ai' };
+      expect(runCompletedPairingChild(ready, {}, offer, true).settings[flag]).toBe('true');
+      expect(runCompletedPairingChild(ready, {}, offer).settings[flag]).toBeUndefined();
+      expect(runCompletedPairingChild({ ...ready, hub_url: 'https://custom-hub.test' }, {}, offer, true).settings[flag]).toBeUndefined();
+    }
+    // A Pro delivery with a memory key is accepted with the key dropped, and still gets the selected board.
+    const proWithKey = { status: 'ready', user_id: 'fixture-owner', setup_token: 'fixture-setup-token', plan: 'pro', hub_url: 'https://sync.cmem.ai', memory_key: 'HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN' };
+    const { settings } = runCompletedPairingChild(proWithKey, {}, offer, true);
+    expect(settings[flag]).toBe('true');
+    // The plan is recorded; no hosted memory, trial or fallback setting is.
+    expect(settings.CLAUDE_MEM_PRO_PLAN).toBe('pro');
+    expect(Object.keys(settings).filter(key => key.startsWith('CLAUDE_MEM_PRO_') && key !== 'CLAUDE_MEM_PRO_PLAN')).toEqual([]);
+  });
+
   it('persists only Cloud credentials and keeps the configured observer and its credentials', () => {
     const initial = {
       CLAUDE_MEM_PROVIDER: 'gemini',
@@ -151,13 +185,84 @@ describe('standalone Cloud Sync installer contract', () => {
       CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://sync.cmem.ai',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: '',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME: expect.any(String),
+      // The plan the account reported, so sync setup and the prompt import recognize the connection.
+      CLAUDE_MEM_PRO_PLAN: 'cloud_sync',
     });
-    expect(settingsMode).toBe(0o600);
+    // Windows has no POSIX permission bits: stat reports 0o666 for a writable file.
+    if (process.platform !== 'win32') expect(settingsMode).toBe(0o600);
+  });
+
+  it('connects Cloud Sync for a Pro account or TeamBrain seat on a Cloud-only pairing and never writes hosted memory credentials', () => {
+    // A Pro account with no Pro settings on this machine (a complimentary plan, or a new computer) only sees the
+    // Cloud Sync offers, so its sign-in arrives on a Cloud-only pairing. Pro includes Cloud Sync: keep the sync
+    // connection, drop the bundled observer credentials, and keep the configured provider. The plan itself is
+    // recorded: without it a complimentary Pro account or seat holder reads as a free install (upgrade prompts,
+    // the prompt import refused, device approval asked again), and `teambrain leave` cannot tell a seat-only
+    // account apart.
+    const initial = { CLAUDE_MEM_PROVIDER: 'claude', CLAUDE_MEM_MODEL: 'haiku' };
+    for (const extra of [
+      { plan: 'pro' },
+      { plan: 'pro', memory_key: 'HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN', memory_base_url: 'https://cmem.ai/api/inference/v1' },
+      { plan: 'trial', memory_key: 'HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN' },
+      // cmem.ai's Cloud Sync page tells a TeamBrain seat "Your current access covers sync", so its sign-in lands here too.
+      { plan: 'teambrain_seat' },
+    ]) {
+      const { output, settings, settingsMode } = runCompletedPairingChild({
+        status: 'ready', user_id: 'pro_user', setup_token: 'PRO_SYNC_TOKEN_MUST_NOT_LEAK', hub_url: 'https://sync.cmem.ai', ...extra,
+      }, initial, 'cloud_sync_monthly');
+      expect(output).toContain(`__PAIRING_RESULT__={"plan":"${extra.plan}","ready":true}`);
+      expect(output).not.toContain('PRO_SYNC_TOKEN_MUST_NOT_LEAK');
+      expect(output).not.toContain('HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN');
+      expect(settings).toEqual({
+        ...initial,
+        CLAUDE_MEM_CLOUD_SYNC_TOKEN: 'PRO_SYNC_TOKEN_MUST_NOT_LEAK',
+        CLAUDE_MEM_CLOUD_SYNC_USER_ID: 'pro_user',
+        CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://sync.cmem.ai',
+        CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: '',
+        CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME: expect.any(String),
+        CLAUDE_MEM_PRO_PLAN: extra.plan,
+      });
+      if (process.platform !== 'win32') expect(settingsMode).toBe(0o600);
+    }
+  });
+
+  it('finishes the browser checkout wait when a Pro account answers a Cloud-only pairing', () => {
+    // The browser funnel's checkout waits in completeCmemTrialPairing (the enrollment poll). Refusing a Pro delivery
+    // here left the checkout unfinished after a successful sign-in.
+    const dataDir = mkdtempSync(join(tmpdir(), 'claude-mem-installer-enrollment-'));
+    try {
+      const initial = { CLAUDE_MEM_PROVIDER: 'claude', CLAUDE_MEM_MODEL: 'haiku' };
+      writeFileSync(join(dataDir, 'settings.json'), JSON.stringify(initial, null, 2));
+      const body = { status: 'ready', user_id: 'pro_user', setup_token: 'PRO_SYNC_TOKEN_MUST_NOT_LEAK', hub_url: 'https://sync.cmem.ai', plan: 'pro', memory_key: 'HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN' };
+      const script = `
+        globalThis.fetch = async () => new Response(${JSON.stringify(JSON.stringify(body))}, { status: 200, headers: { 'content-type': 'application/json' } });
+        const { completeCmemTrialPairing } = await import('./src/npx-cli/commands/install.ts');
+        const pairing = { pairingId: 'P', secret: 'S', pollIntervalMs: 1, userCode: 'ABCD-2345', authorizationUrl: 'https://cmem.ai/login', checkoutUrl: 'https://cmem.ai/checkout', cloudSyncOffer: 'cloud_sync_monthly' };
+        const delivered = await completeCmemTrialPairing(pairing, 'test-version', { opened: true });
+        console.log('__ENROLLMENT__=' + JSON.stringify({ plan: delivered?.plan, memory: delivered?.memory ?? null }));
+      `;
+      const run = Bun.spawnSync([process.execPath, '--eval', script], {
+        cwd: repoRoot, env: { ...process.env, CLAUDE_MEM_DATA_DIR: dataDir, CLAUDE_MEM_TELEMETRY: '0' }, stdout: 'pipe', stderr: 'pipe',
+      });
+      const output = decoder.decode(run.stdout) + decoder.decode(run.stderr);
+      expect(run.exitCode, output).toBe(0);
+      expect(output).toContain('__ENROLLMENT__={"plan":"pro","memory":null}');
+      expect(output).toContain('Cloud Sync connected through your CMEM Pro plan.');
+      expect(output).not.toMatch(/CMEM Pro .*active\./);
+      expect(output).not.toContain('HOSTED_MEMORY_KEY_MUST_NOT_BE_WRITTEN');
+      const settings = JSON.parse(readFileSync(join(dataDir, 'settings.json'), 'utf-8'));
+      expect(settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN).toBe('PRO_SYNC_TOKEN_MUST_NOT_LEAK');
+      expect(settings.CLAUDE_MEM_PROVIDER).toBe('claude');
+      expect(settings.CLAUDE_MEM_PRO_PLAN).toBe('pro');
+      expect(Object.keys(settings).filter(key => key.startsWith('CLAUDE_MEM_PRO_') && key !== 'CLAUDE_MEM_PRO_PLAN')).toEqual([]);
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
   });
 
   it('rejects bundled or hosted credential delivery for a Cloud-only pairing before writing settings', () => {
     const initial = { CLAUDE_MEM_PROVIDER: 'claude', CLAUDE_MEM_MODEL: 'haiku' };
-    for (const extra of [{ plan: 'pro' }, { plan: 'cloud_sync', memory_key: 'UNEXPECTED_MEMORY_KEY', memory_base_url: 'https://cmem.ai/api/inference/v1' }]) {
+    for (const extra of [{ plan: 'none' }, { plan: 'teambrain_seat', memory_key: 'UNEXPECTED_MEMORY_KEY' }, { plan: 'cloud_sync', memory_key: 'UNEXPECTED_MEMORY_KEY', memory_base_url: 'https://cmem.ai/api/inference/v1' }]) {
       const { output, settings } = runCompletedPairingChild({
         status: 'ready', user_id: 'cloud_user', setup_token: 'UNEXPECTED_SETUP_TOKEN', hub_url: 'https://sync.cmem.ai', ...extra,
       }, initial, 'cloud_sync_annual');
@@ -173,50 +278,6 @@ describe('standalone Cloud Sync installer contract', () => {
 /** Project-local scratch (gitignored) for the auto-update cases below, never the system temp folder. */
 const scratchRoot = join(repoRoot, '.scratch', 'test-runs');
 
-function runDeferredLoginChild(
-  status: number,
-  extraEnv: Record<string, string> = {},
-  unsetEnv: string[] = [],
-  fixture: { responseBody?: Record<string, unknown>; credentials?: Record<string, unknown> } = {},
-): { output: string; exitCode: number } {
-  mkdirSync(scratchRoot, { recursive: true });
-  const dataDir = mkdtempSync(join(scratchRoot, 'claude-mem-installer-deferred-'));
-  try {
-    if (fixture.credentials) writeFileSync(join(dataDir, 'intent-install.json'), JSON.stringify(fixture.credentials), { mode: 0o600 });
-    const body = fixture.responseBody ?? (status === 200 ? validStartBody : '');
-    const script = `
-      globalThis.fetch = async () => {
-        console.log('__FETCH_CALLED__');
-        return new Response(${JSON.stringify(typeof body === 'string' ? body : JSON.stringify(body))}, {
-          status: ${status},
-          headers: { 'content-type': 'application/json' },
-        });
-      };
-      const { offerDeferredLogin } = await import('./src/npx-cli/commands/install.ts');
-      await offerDeferredLogin({ provider: 'claude', providerSource: 'default' }, 'test-version');
-      console.log('__DEFERRED_DONE__');
-    `;
-    const env: Record<string, string | undefined> = {
-      ...process.env,
-      CLAUDE_MEM_DATA_DIR: dataDir,
-      CLAUDE_MEM_TELEMETRY: '0',
-      ...extraEnv,
-    };
-    for (const key of unsetEnv) delete env[key];
-    const result = Bun.spawnSync([process.execPath, '--eval', script], {
-      cwd: repoRoot,
-      env,
-      stdin: 'ignore',
-      stdout: 'pipe',
-      stderr: 'pipe',
-    });
-    const output = decoder.decode(result.stdout) + decoder.decode(result.stderr);
-    return { output, exitCode: result.exitCode };
-  } finally {
-    rmSync(dataDir, { recursive: true, force: true });
-  }
-}
-
 describe('installer OAuth start failure classification', () => {
   const realFetch = globalThis.fetch;
   const withFetch = async (
@@ -229,7 +290,7 @@ describe('installer OAuth start failure classification', () => {
     if (opts.credentials) writeFileSync(join(dataDir, 'intent-install.json'), JSON.stringify(opts.credentials), { mode: 0o600 });
     globalThis.fetch = ((url: unknown, init?: RequestInit) => impl(init, String(url))) as typeof fetch;
     try {
-      return await startInstallerOAuthPairing({ source: 'npx-installer-deferred', timeoutMs: opts.timeoutMs, cloudSyncOffer: opts.cloudSyncOffer });
+      return await startInstallerOAuthPairing({ timeoutMs: opts.timeoutMs, cloudSyncOffer: opts.cloudSyncOffer });
     } finally {
       globalThis.fetch = realFetch;
       if (previousDataDir === undefined) delete process.env.CLAUDE_MEM_DATA_DIR;
@@ -350,7 +411,7 @@ describe('installer OAuth start failure classification', () => {
     expect(lastOAuthStartFailure()).toBe('timeout');
   });
 
-  it('clears the failure and sends the deferred source on success', async () => {
+  it('clears the failure and sends the installer source on success', async () => {
     const seen: string[] = [];
     const pairing = await withFetch(async (init) => {
       seen.push(String(init?.body));
@@ -359,7 +420,7 @@ describe('installer OAuth start failure classification', () => {
     expect(pairing?.pairingId).toBe(pairingId);
     expect(lastOAuthStartFailure()).toBeNull();
     expect(lastOAuthStartErrorMessage()).toBeNull();
-    expect(seen[0]).toContain('"source":"npx-installer-deferred"');
+    expect(seen[0]).toContain('"source":"npx-installer"');
   });
 });
 
@@ -450,61 +511,6 @@ describe('installer trial-ready contract', () => {
     expect(parseInstallerOAuthStartBody({ ...validStartBody, expires_in: -5 })).not.toHaveProperty('expiresAt');
   });
 
-  it('prints only the login-only link for a deferred non-interactive sign-in', () => {
-    const { output, exitCode } = runDeferredLoginChild(200, {}, ['CI']);
-    expect(exitCode, output).toBe(0);
-    expect(output).toContain('__FETCH_CALLED__');
-    expect(output).toContain('Sign-in link: https://cmem.ai/login?next=');
-    expect(output).toContain('AGENT: show this link to the user');
-    expect(output).not.toContain(checkoutUrl);
-    expect(output).not.toContain('trial=7');
-    expect(output).not.toContain('ABCD-2345');
-    expect(output).not.toContain('bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb');
-    expect(output).toContain('__DEFERRED_DONE__');
-  });
-
-  it('reports an optional sign-in failure and preserves the completed install exit status', () => {
-    const { output, exitCode } = runDeferredLoginChild(503, {}, ['CI']);
-    expect(exitCode, output).toBe(0);
-    expect(output).toContain('__FETCH_CALLED__');
-    expect(output).not.toContain('Sign-in link:');
-    expect(output).not.toContain('AGENT:');
-    // #5493 — the reason is appended after the prefix, so a refusal no longer
-    // reads as a network problem.
-    expect(output).toContain('Could not start the optional claude-mem sign-in: cmem.ai answered HTTP 503');
-    expect(output).toContain('__DEFERRED_DONE__');
-  });
-
-  it('shows the server error message when optional sign-in rejects the install identity', () => {
-    const { output, exitCode } = runDeferredLoginChild(401, {}, ['CI'], {
-      responseBody: { error: 'intent_credentials_invalid', message: 'This installation credential was not accepted.' },
-    });
-    expect(exitCode, output).toBe(0);
-    expect(output).toContain('This installation credential was not accepted.');
-    expect(output).toContain('__FETCH_CALLED__');
-    expect(output).not.toContain('Sign-in link:');
-  });
-
-  it('shows local credential errors at optional sign-in without sending a request', () => {
-    const { output, exitCode } = runDeferredLoginChild(200, {}, ['CI'], {
-      credentials: { install_id: '1'.repeat(32) },
-    });
-    expect(exitCode, output).toBe(0);
-    expect(output).toContain('Hosted intent credentials are invalid');
-    expect(output).not.toContain('__FETCH_CALLED__');
-    expect(output).not.toContain('Sign-in link:');
-  });
-
-  it('never starts the deferred sign-in for an installer run the auto-updater started', () => {
-    const { output, exitCode } = runDeferredLoginChild(200, { [INSTALL_RUN_BY_AUTO_UPDATE_ENV]: '1' }, ['CI']);
-    expect(exitCode, output).toBe(0);
-    expect(output).not.toContain('__FETCH_CALLED__');
-    expect(output).not.toContain('Sign-in link:');
-    expect(output).toContain('__DEFERRED_DONE__');
-    // Any other value is a person's own install, which still gets the offer.
-    expect(runDeferredLoginChild(200, { [INSTALL_RUN_BY_AUTO_UPDATE_ENV]: '0' }, ['CI']).output).toContain('Sign-in link:');
-  });
-
   it('sends install_completed for a person\'s install, and none for an installer run the auto-updater started', () => {
     const runCaptureInstallCompleted = (extraEnv: Record<string, string>): string => {
       mkdirSync(scratchRoot, { recursive: true });
@@ -575,14 +581,6 @@ describe('installer trial-ready contract', () => {
     // Any other value is a person's own install, which still reports its failure.
     expect(runCaptureInstallFailed({ [INSTALL_RUN_BY_AUTO_UPDATE_ENV]: '0' })).toContain('[telemetry] {"event":"install_failed"');
     expect(runCaptureInstallFailed({ [INSTALL_RUN_BY_AUTO_UPDATE_ENV]: '1' })).not.toContain('"event":"install_failed"');
-  });
-
-  it('never contacts cmem.ai for the deferred offer under CI', () => {
-    const { output, exitCode } = runDeferredLoginChild(200, { CI: '1' });
-    expect(exitCode, output).toBe(0);
-    expect(output).not.toContain('__FETCH_CALLED__');
-    expect(output).not.toContain('Sign-in link:');
-    expect(output).toContain('__DEFERRED_DONE__');
   });
 
   it('rejects OAuth starts without both browser destinations', () => {
@@ -790,7 +788,7 @@ describe('installer trial-ready contract', () => {
     });
   });
 
-  it('writes only the sync connection for a body without observer credentials', () => {
+  it('writes the sync connection and the plan, and no observer settings, for a body without observer credentials', () => {
     const settings = buildTrialReadySettings(parseTrialReadyBody({
       status: 'ready',
       user_id: 'seat_user',
@@ -804,6 +802,7 @@ describe('installer trial-ready contract', () => {
       CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://sync.cmem.ai',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: '',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME: 'test-device',
+      CLAUDE_MEM_PRO_PLAN: 'teambrain_seat',
     });
   });
 
@@ -862,10 +861,11 @@ describe('installer trial-ready contract', () => {
     expect(settings.CLAUDE_MEM_PRO_MEMORY_KEY).toBe('MEMORY_KEY_MUST_NOT_LEAK');
     expect(settings).not.toHaveProperty('CLAUDE_MEM_PROVIDER');
     expect(settings).not.toHaveProperty('CLAUDE_MEM_OPENROUTER_API_KEY');
-    expect(settingsMode).toBe(0o600);
+    // Windows has no POSIX permission bits: stat reports 0o666 for a writable file.
+    if (process.platform !== 'win32') expect(settingsMode).toBe(0o600);
   });
 
-  it('persists a seat-only ready response as the sync connection alone, leaving the observer as it was', () => {
+  it('persists a seat-only ready response as the sync connection and the seat plan, leaving the observer as it was', () => {
     const { output, settings } = runCompletedPairingChild({
       status: 'ready',
       user_id: 'seat_user',
@@ -893,6 +893,8 @@ describe('installer trial-ready contract', () => {
       CLAUDE_MEM_CLOUD_SYNC_HUB_URL: 'https://sync.cmem.ai',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_ID: '',
       CLAUDE_MEM_CLOUD_SYNC_DEVICE_NAME: expect.any(String),
+      // `teambrain leave` reads this to know that the seat was this install's only sync access.
+      CLAUDE_MEM_PRO_PLAN: 'teambrain_seat',
     });
   });
 

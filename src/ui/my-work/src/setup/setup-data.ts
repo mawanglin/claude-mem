@@ -1,12 +1,12 @@
+import { SETUP_TOOLS, type SetupTool } from './agent-connections'
 // What the funnel screens show. Every screen reads it through props; nothing here is made up.
-// The live source fills it from the worker (prompt scan, extraction, usage, setup state); `?source=sample` loads
+// The live source fills it from the worker (prompt scan, extraction, setup state); `?source=sample` loads
 // setup-sample.ts instead, and only then.
-import { toSetupUsage, type SetupScanUsage, type SetupUsage } from './setup-usage'
 import { choiceLocked } from './setup-flow'
 import { revealFromSnapshot, type SnapshotWithSetup, type WorkerExtraction } from './setup-reveal'
 import { noteFor, searchUrl, toMemoryResults, type MemoryResult, type WorkerSearchResult } from './setup-search'
 import { applySseFrame } from '../live/parse-sse-frame'
-import { HISTORY_IMPORT_RUN_STATES, INTENT_MAX_UPLOAD_BYTES, type HistoryImportRunState, type SetupBranch, type SetupCheckoutState, type SetupCloudSyncOffer, type SetupEvent, type SetupMemoryBilling, type SetupScanPhase, type SetupStatus } from '../../../../shared/setup-funnel.ts'
+import { CLOUD_SYNC_OFFER_TERMS, HISTORY_IMPORT_RUN_STATES, INTENT_MAX_UPLOAD_BYTES, type HistoryImportRunState, type SetupBranch, type SetupCheckoutState, type SetupCloudSyncOffer, type SetupEvent, type SetupMemoryBilling, type SetupScanPhase, type SetupStatus } from '../../../../shared/setup-funnel.ts'
 import { hasPendingInstallSetup, type SetupInstallSelection, type SetupInstallState } from '../../../../shared/setup-install.ts'
 
 /** Mirrors the worker's SetupScanState (src/services/prompt-import/setup-scan.ts), trimmed to what the screen shows. */
@@ -42,17 +42,20 @@ export interface SetupScanView {
 /** The owner's newest typed prompts, quoted as typed (SetupScanState.recentPrompts). */
 export interface SetupRecentPrompt { agent: string; at: string; text: string }
 /** The worker's subsidized hosted setup extraction. */
-/** On The Go checkout, mirrored from the installer that runs it (`null` until the page asks). */
-export interface SetupCheckoutView { state: SetupCheckoutState; error: string | null }
+/**
+ * On The Go checkout, mirrored from the installer that runs it (`null` until the page asks). `userCode` is the
+ * device code cmem.ai asks for while the checkout waits: a resumed installer runs hidden, so the page shows it.
+ * `expiresAt` (ISO, or null without one) is when that code stops working; the page hides the code from then on.
+ */
+export interface SetupCheckoutView { state: SetupCheckoutState; error: string | null; userCode?: string | null; expiresAt?: string | null }
 /** What the installer did with the choice. A failed handoff can be retried from the setup page. */
 export interface SetupInstallerView { stage: InstallerStage; error: string | null }
 export type SetupExtraction = Pick<WorkerExtraction, 'state' | 'step'>
 
-export type { RevealGoal, RevealRule, RevealSets, RevealWork } from './setup-reveal'
+export type { RevealSets } from './setup-reveal'
 import type { RevealSets } from './setup-reveal'
 import type { InstallerStage, SetupStep } from './setup-flow'
 
-export type { Persona, SetupScanUsage, SetupUsage, UsageCoverage } from './setup-usage'
 
 export interface SetupHistory { projects: number; sessions: number; observations: number }
 /**
@@ -66,6 +69,7 @@ export interface SetupHistory { projects: number; sessions: number; observations
  */
 export interface HistoryImportProgress {
   state: Exclude<HistoryImportRunState, 'idle'>; percent: number; imported: number; error: string | null
+  errorStatus?: number; errorMessage?: string
   sent?: number; total?: number; skipped?: number; unconfirmed?: number
 }
 
@@ -79,10 +83,13 @@ export type SetupFailureKind = 'unreachable' | 'refused' | 'page'
 /** A failed request whose kind is known. `message` keeps the browser's or the worker's own words, for the Details fold. */
 export class SetupRequestError extends Error {
   kind: SetupFailureKind
-  constructor(kind: SetupFailureKind, message: string) {
+  /** The worker's HTTP status when it answered and refused. */
+  status?: number
+  constructor(kind: SetupFailureKind, message: string, status?: number) {
     super(message)
     this.name = 'SetupRequestError'
     this.kind = kind
+    this.status = status
   }
 }
 
@@ -103,7 +110,7 @@ export interface SetupData {
   connectionError: string | null
   /** Whether the connection error got no answer at all or a refusal; null with no error. */
   connectionErrorKind: SetupFailureKind | null
-  choice: (SetupChoice & { usage?: SetupUsage }) | null
+  choice: SetupChoice | null
   /** Undefined until the first state response; null for older/already configured installers. */
   install: SetupInstallState | null | undefined
   scan: SetupScanView
@@ -114,7 +121,6 @@ export interface SetupData {
   checkout: SetupCheckoutView | null
   /** `null` until an installer reports. */
   installer: SetupInstallerView | null
-  usage: SetupUsage | null
   alreadyPro: boolean
   /** Finish Setup tool ids found on this machine; they come pre-ticked. */
   detectedTools: string[]
@@ -126,7 +132,7 @@ export interface SetupData {
 }
 
 /** The storage plan explicitly selected in the installer. */
-export interface SetupChoice { branch: SetupBranch; memoryBilling: SetupMemoryBilling; cloudSyncOffer?: SetupCloudSyncOffer }
+export interface SetupChoice { branch: SetupBranch; memoryBilling: SetupMemoryBilling; cloudSyncOffer?: SetupCloudSyncOffer; shareWorkView?: true }
 
 export interface SetupSource {
   readonly kind: 'local' | 'sample'
@@ -136,6 +142,8 @@ export interface SetupSource {
   configureInstall(selection: SetupInstallSelection): Promise<void>
   /** Starts another scan only after the user chooses to retry a failure. */
   retryScan(): Promise<void>
+  /** Ends the 98% wait at once so setup can go on; the owner's own AI keeps refreshing (POST /api/setup/scan/continue). */
+  continueScan(): Promise<void>
   /** Changes the hosted setup results preference without pausing the scan or upload. */
   setImproveProduct(improveProduct: boolean): Promise<void>
   /** Answers the upload question: true sends the scanned prompts to cmem.ai, false keeps them on this machine. */
@@ -163,12 +171,11 @@ export const EMPTY_SETUP_DATA: SetupData = {
   choice: null,
   install: undefined,
   scan: { agents: [], percent: 0, phase: 'idle', done: false, error: null, improveProduct: true, uploadedAgents: null },
-  reveal: { goals: null, work: null, rules: null, focusAreas: null, requests: [], requestReadErrorCount: 0 },
+  reveal: { goalCount: null, workCount: null, ruleCount: null, focusAreas: null, requests: [], requestReadErrorCount: 0 },
   extraction: null,
   recentPrompts: [],
   checkout: null,
   installer: null,
-  usage: null,
   alreadyPro: false,
   detectedTools: [],
   history: null,
@@ -196,25 +203,36 @@ interface WorkerScanState extends Omit<SetupScanView, 'agents' | 'improveProduct
   improveProduct?: boolean
   /** An older worker sends no canRunSetup / cannotRunReason / uploadBytes. */
   agents: Array<Omit<SetupScanAgent, 'canRunSetup' | 'cannotRunReason' | 'uploadBytes'> & Partial<Pick<SetupScanAgent, 'canRunSetup' | 'cannotRunReason' | 'uploadBytes'>> & { fromMemory?: number; fromTranscripts?: number }>
-  /** The 30-day token usage the same pass sums, once the scan is done. */
-  usage?: SetupScanUsage | null
   recentPrompts?: SetupRecentPrompt[]
 }
-interface WorkerHistoryImport { state: HistoryImportRunState; percent: number; imported: number; error: string | null; sent?: number; total?: number; skipped?: number; unconfirmed?: number }
+interface WorkerHistoryImport {
+  state: HistoryImportRunState; percent: number; imported: number; error: string | null
+  errorStatus?: number | null; errorMessage?: string | null
+  sent?: number; total?: number; skipped?: number; unconfirmed?: number
+}
 interface WorkerSetupState {
   choice?: SetupData['choice']
   install?: SetupInstallState | null
-  status: SetupStatus; alreadyPro: boolean; checkout?: SetupCheckoutView | null
+  status: SetupStatus; alreadyPro: boolean
+  /** `deviceCodeWaiting`: the code itself is read from the origin-guarded route (readDeviceCode). */
+  checkout?: { state: SetupCheckoutState; error: string | null; deviceCodeWaiting?: true } | null
   installer?: SetupInstallerView | null
   history?: SetupHistory | null; historyImport?: WorkerHistoryImport | null
 }
 const count = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : undefined
+const httpStatus = (value: unknown) => typeof value === 'number' && Number.isSafeInteger(value) && value >= 100 && value <= 599 ? value : undefined
+const nonEmptyText = (value: unknown) => typeof value === 'string' && value.trim() ? value.trim() : undefined
 /** Whether the worker's word is a run state this page knows (the list's one definition is setup-funnel.ts). */
 const knownRunState = (state: unknown): state is HistoryImportRunState => HISTORY_IMPORT_RUN_STATES.includes(state as HistoryImportRunState)
-const toHistoryImport = (run: WorkerHistoryImport | null | undefined): HistoryImportProgress | null =>
+const toHistoryImport = (run: WorkerHistoryImport | null | undefined): HistoryImportProgress | null => {
   // No run yet, or a state this page cannot word (a newer worker's): nothing to show, and nothing called running.
-  !run || run.state === 'idle' || !knownRunState(run.state) ? null : {
+  if (!run || run.state === 'idle' || !knownRunState(run.state)) return null
+  const errorStatus = run.state === 'failed' ? httpStatus(run.errorStatus) : undefined
+  const errorMessage = run.state === 'failed' ? nonEmptyText(run.errorMessage) : undefined
+  return {
     state: run.state, percent: run.percent, imported: run.imported, error: run.state === 'failed' ? run.error : null,
+    ...(errorStatus !== undefined ? { errorStatus } : {}),
+    ...(errorMessage !== undefined ? { errorMessage } : {}),
     // Older workers send neither; the screen shows "<sent> of <total>" only when both are real counts.
     ...(count(run.sent) !== undefined && count(run.total) ? { sent: count(run.sent), total: count(run.total) } : {}),
     // Finish Setup's receipt says what the skipped ones were only when the worker counted them.
@@ -222,6 +240,7 @@ const toHistoryImport = (run: WorkerHistoryImport | null | undefined): HistoryIm
     // Only a stopped run has a batch whose answer never came; 0 means there was none.
     ...(run.state === 'stopped' && count(run.unconfirmed) ? { unconfirmed: count(run.unconfirmed) } : {}),
   }
+}
 
 async function workerJson<T>(url: string, init?: RequestInit): Promise<T> {
   let response: Response
@@ -233,7 +252,7 @@ async function workerJson<T>(url: string, init?: RequestInit): Promise<T> {
   try { answer = await response.json() } catch { /* A body that isn't JSON leaves only the status to report. */ }
   if (!response.ok) {
     const reason = (answer as { error?: unknown } | null)?.error
-    throw new SetupRequestError('refused', typeof reason === 'string' ? reason : `The worker answered ${response.status} for ${url}.`)
+    throw new SetupRequestError('refused', typeof reason === 'string' ? reason : `The worker answered ${response.status} for ${url}.`, response.status)
   }
   return answer as T
 }
@@ -262,6 +281,8 @@ let desiredImproveProduct: boolean | undefined
 let appliedImproveProduct: boolean | undefined
 let preferenceReady: Promise<void> = Promise.resolve()
 let retryLocalScan: (() => Promise<void>) | null = null
+/** Ends the 98% wait at once, set while the page is subscribed; the refresh keeps running. */
+let continueLocalScan: (() => Promise<void>) | null = null
 let acknowledgeInstallConnection: (() => void) | null = null
 /** Sends an import start or stop and shows the worker's answer (set while the page is subscribed). */
 let sendImportRequest: ((url: string) => Promise<void>) | null = null
@@ -269,14 +290,13 @@ const askImport = async (url: string) => { if (sendImportRequest) await sendImpo
 
 /**
  * The local worker: the prompt scan (started here when it has not run, then followed on the work view's event
- * stream), the 30-day token usage that scan sums, the setup state, and the Reveal's sets from the work view snapshot. Search and import land in funnel
+ * stream), the setup state, and the Reveal's sets from the work view snapshot. Search and import land in funnel
  * Phases 9-10; until then those parts stay empty.
  */
 export const localSetupSource: SetupSource = {
   kind: 'local',
   subscribe(onData) {
     let data = EMPTY_SETUP_DATA
-    let liveUsage: SetupUsage | null = null
     let closed = false
     let scanRevision = 0
     let stateRevision = 0
@@ -287,25 +307,52 @@ export const localSetupSource: SetupSource = {
     const applyScan = (scan: WorkerScanState) => {
       scanRevision++
       appliedImproveProduct = scan.improveProduct ?? true
-      liveUsage = scan.usage ? toSetupUsage(scan.usage) : null
       publish({
         scan: toScanView(scan),
-        usage: data.choice?.usage ?? liveUsage,
         recentPrompts: scan.recentPrompts ?? [],
         // Finish Setup pre-ticks the tools the scan found on this machine.
         detectedTools: scan.agents.filter((agent) => agent.detected).map((agent) => agent.id).filter((id) => SETUP_TOOLS.some((tool) => tool.id === id)),
       })
     }
+    // The device code of the pairing the open checkout waits on. The setup state only says one waits (any localhost
+    // page can read it), so the code comes from the guarded route; only the newest read counts.
+    let deviceCodeRevision = 0
+    const DEVICE_CODE_RETRY_MS = 2_000
+    const readDeviceCode = async (revision = ++deviceCodeRevision) => {
+      try {
+        const { userCode, expiresAt } = await workerJson<{ userCode: string; expiresAt: string | null }>('/api/setup/checkout/device-code')
+        if (closed || revision !== deviceCodeRevision || data.checkout?.state !== 'waiting') return
+        publish({ checkout: { ...data.checkout, userCode, expiresAt } })
+      } catch (error) {
+        if (closed || revision !== deviceCodeRevision || data.checkout?.state !== 'waiting') return
+        // Only a 404 means no code waits any more, so the shown one goes. Any other failure keeps it.
+        if (error instanceof SetupRequestError && error.kind === 'refused' && error.status === 404) {
+          publish({ checkout: { ...data.checkout, userCode: null, expiresAt: null } })
+          return
+        }
+        // Frames only come on state changes, so a page still without a code asks again after each failed read. The
+        // tries have no count cap: an answer (a code or a 404), a newer read or frame, the checkout no longer
+        // waiting, or the page closing ends them (the checks above), and each try is one read of the local worker.
+        if (data.checkout.userCode) return
+        setTimeout(() => { void readDeviceCode(revision) }, DEVICE_CODE_RETRY_MS)
+      }
+    }
     const applyState = (state: WorkerSetupState) => {
       stateRevision++
+      const codeWaiting = state.checkout?.state === 'waiting' && state.checkout.deviceCodeWaiting === true
+      // Until the read answers, a waiting checkout keeps the code it showed, so the page does not flicker on each frame.
+      const shown = codeWaiting && data.checkout?.state === 'waiting' ? data.checkout : null
+      const userCode = shown?.userCode ?? null
+      const expiresAt = shown?.expiresAt ?? null
+      if (codeWaiting) void readDeviceCode()
+      else deviceCodeRevision++
       publish({
       connectionError: null,
       connectionErrorKind: null,
       choice: state.choice ?? null,
-      usage: state.choice?.usage ?? liveUsage,
       install: state.install ?? null,
       alreadyPro: state.alreadyPro,
-      checkout: state.checkout ? { state: state.checkout.state, error: state.checkout.error } : null,
+      checkout: state.checkout ? { state: state.checkout.state, error: state.checkout.error, userCode, expiresAt } : null,
       installer: state.installer ? { stage: state.installer.stage, error: state.installer.error } : null,
       // Nothing to bring along on a new install: the import offer stays hidden.
       history: state.history && state.history.observations > 0 ? state.history : null,
@@ -351,6 +398,14 @@ export const localSetupSource: SetupSource = {
       const started = await postJson<WorkerScanState>('/api/setup/scan', desiredImproveProduct === undefined ? {} : { improveProduct: desiredImproveProduct })
       if (!closed && scanRevision === revision) applyScan(started)
     }
+    // The page's Continue at 98%: the worker finishes the wait and answers the finished scan, which the page shows
+    // before it moves on. The refresh itself keeps running in the background.
+    const continueScan = async () => {
+      const continued = await postJson<WorkerScanState>('/api/setup/scan/continue', {})
+      // Unlike a start, this answer is newer than every frame before it: the worker only answers after it finished
+      // the wait, so applying it unconditionally is what lets the page leave the scan on the same click.
+      if (!closed) applyScan(continued)
+    }
     let initialScanLoaded = false
     let startingScan = false
     const ensureScanStarted = async () => {
@@ -372,6 +427,7 @@ export const localSetupSource: SetupSource = {
     acknowledgeInstallConnection = acknowledgeConnection
     // Retrying may repeat hosted extraction, so only the page's explicit action invokes this.
     retryLocalScan = startScan
+    continueLocalScan = continueScan
     // The answer is the run as the worker held it when it took the request, so the page knows at once that the upload
     // runs or stopped, whichever of the answer and the event stream arrives first. An upload frame after the request is
     // at least as new (above).
@@ -414,6 +470,7 @@ export const localSetupSource: SetupSource = {
     return () => {
       closed = true
       if (retryLocalScan === startScan) retryLocalScan = null
+      if (continueLocalScan === continueScan) continueLocalScan = null
       if (acknowledgeInstallConnection === acknowledgeConnection) acknowledgeInstallConnection = null
       if (sendImportRequest === importRequest) sendImportRequest = null
       stream.close()
@@ -426,6 +483,10 @@ export const localSetupSource: SetupSource = {
     // Nothing was sent: the page has no connection to start from, so its words are the page's own (reload).
     if (!retryLocalScan) throw new SetupRequestError('page', 'The setup page is not connected to the worker. Reload it to try again.')
     await retryLocalScan()
+  },
+  async continueScan() {
+    if (!continueLocalScan) throw new SetupRequestError('page', 'The setup page is not connected to the worker. Reload it to try again.')
+    await continueLocalScan()
   },
   async setImproveProduct(improveProduct) {
     desiredImproveProduct = improveProduct
@@ -459,30 +520,15 @@ export const localSetupSource: SetupSource = {
   async forgetNote(id) { await workerJson(`/api/observation/${id}`, { method: 'DELETE' }) },
 }
 
-/** D6 plan prices, in cents. Plan prices only, never per-run spend. */
-export const PLAN = { name: 'CMEM Pro', monthlyCents: 3000, cloudSyncCents: 1200 } as const
+/**
+ * The hosted bundle a choice saved before Cloud Sync was sold on its own still checks out with (checkout-screen.tsx
+ * `legacyHosted`): CMEM Pro's monthly price in cents and its trial's length in days, and Cloud Sync's monthly price,
+ * which is the monthly Cloud Sync offer's from the one price definition (CLOUD_SYNC_OFFER_TERMS). The screen words every
+ * line with these values, none typed into its words. Plan prices only, never per-run spend.
+ */
+export const LEGACY_HOSTED_PLAN = { monthlyCents: 3000, trialDays: 30, cloudSyncCents: CLOUD_SYNC_OFFER_TERMS.cloud_sync_monthly.cents } as const
 
-export const CMEM_MCP_URL = 'https://cmem.ai/api/mcp'
-
-/** Finish Setup tools. Names, descriptions and steps come from the PROTO workspace tool list and CONNECTOR-EVIDENCE.md. */
-export interface SetupTool {
-  id: string
-  name: string
-  /** Local tools capture work on this machine; cloud readers only exist with On The Go. */
-  kind: 'local' | 'cloud'
-  /** Already configured by the install step; shown as connected in Finish Setup. */
-  installed?: boolean
-  steps?: string[]
-  commands?: string[]
-  guide?: { href: string; label: string }
-}
-export const SETUP_TOOLS: SetupTool[] = [
-  { id: 'claude-code', name: 'Claude Code', kind: 'local', commands: ['claude mcp add --transport http --scope user cmem https://cmem.ai/api/mcp', 'claude mcp login cmem', 'claude mcp list'], guide: { href: 'https://code.claude.com/docs/en/mcp', label: 'Claude Code connection guide' } },
-  { id: 'claude-ai', name: 'Claude.ai', kind: 'cloud', steps: ['Open Customize, then Connectors, and choose + Add.', 'Choose Add custom connector, name it CMEM, paste the URL, and continue.', 'Complete the OAuth sign-in and add the connector. Enable it in a chat from +, then Connectors.'], guide: { href: 'https://support.claude.com/en/articles/11175166-get-started-with-custom-connectors-using-remote-mcp', label: 'Claude connection guide' } },
-  { id: 'codex', name: 'Codex CLI', kind: 'local', commands: ['codex mcp add cmem --url https://cmem.ai/api/mcp', 'codex mcp login cmem', 'codex mcp list'], guide: { href: 'https://learn.chatgpt.com/docs/extend/mcp', label: 'Codex connection guide' } },
-  { id: 'gemini-cli', name: 'Gemini CLI', kind: 'cloud', steps: ['Add CMEM as a remote HTTP MCP server.', 'Authenticate CMEM inside Gemini CLI, then check the available tools.'], commands: ['gemini mcp add --transport http --scope user cmem https://cmem.ai/api/mcp', '/mcp auth cmem', '/mcp list'], guide: { href: 'https://geminicli.com/docs/tools/mcp-server/', label: 'Gemini CLI connection guide' } },
-  { id: 'chatgpt', name: 'ChatGPT', kind: 'cloud', steps: ['Open ChatGPT Plugins and choose +, then Add custom MCP server.', 'Paste the CMEM URL, choose OAuth, and create the plugin.', 'Review the available tools, install the plugin, then @mention it in a chat.'], guide: { href: 'https://developers.openai.com/plugins/deploy/connect-chatgpt', label: 'ChatGPT connection guide' } },
-]
+export { CMEM_MCP_URL, SETUP_TOOLS, type SetupTool } from './agent-connections'
 
 /** The install selection is authoritative; cloud readers remain an optional next step. */
 export function setupToolsForInstall(install: SetupInstallState | null | undefined): SetupTool[] {

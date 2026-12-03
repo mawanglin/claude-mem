@@ -10,19 +10,27 @@ import { ContextCacheService } from '../../src/services/worker/ContextCacheServi
 import { ChromaSyncState } from '../../src/services/sync/ChromaSyncState.js';
 import { contextCacheDir, contextCacheFilePath, contextCacheKeys, readContextCache } from '../../src/shared/context-cache.js';
 import { paths } from '../../src/shared/paths.js';
+import { RESTORE_FIXTURE_SCHEMA } from './fixtures/restore-schema.js';
 
 function makeDb(path: string, note: string): void {
   const db = new Database(path);
   try {
-    db.exec('CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT, note TEXT)');
-    db.prepare('INSERT INTO observations (note) VALUES (?)').run(note);
+    db.exec(RESTORE_FIXTURE_SCHEMA);
+    const insert = db.prepare('INSERT INTO observations (note) VALUES (?)');
+    insert.run(note);
+    insert.finalize();
   } finally { db.close(); }
 }
 
 function readNote(path: string): string {
   const db = new Database(path, { readonly: true });
-  try { return (db.prepare('SELECT note FROM observations').get() as { note: string }).note; }
-  finally { db.close(); }
+  try {
+    // An unfinalized statement keeps the file open on Windows after close(), which
+    // blocks the restore's rename over it.
+    const select = db.prepare('SELECT note FROM observations');
+    try { return (select.get() as { note: string }).note; }
+    finally { select.finalize(); }
+  } finally { db.close(); }
 }
 
 async function fixture() {

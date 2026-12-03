@@ -14,7 +14,7 @@ export function readSaveReceipt(body: unknown): SaveReceipt | undefined {
 
 /**
  * What the review POST answered. Anything else throws: a failed save is never silent. `serverMessage`: the worker's own
- * reason, or null when it gave none; the drawer words each outcome itself and folds this under Details (G17).
+ * reason, or null when it gave none; the request page words each outcome itself and folds this under Details (G17).
  */
 export type ReviewResponse =
   | { kind: 'saved'; snapshot: unknown; save?: SaveReceipt }
@@ -49,7 +49,8 @@ export function readReviewResponse(status: number, body: unknown): ReviewRespons
     return { kind: 'saved', snapshot: body, ...(save ? { save } : {}) }
   }
   if (status === 409) {
-    const snapshot = (body as { snapshot?: unknown } | null)?.snapshot
+    const conflict = body as { overview?: unknown; snapshot?: unknown } | null
+    const snapshot = conflict?.overview ?? conflict?.snapshot
     return { kind: 'conflict', serverMessage: serverErrorText(body), ...(snapshot ? { snapshot } : {}) }
   }
   if (status === 503) return { kind: 'unavailable', serverMessage: serverErrorText(body) }

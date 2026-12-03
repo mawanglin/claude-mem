@@ -49,8 +49,8 @@ type Mark = { label: string; more: string | null; name: string | null };
     return Response.json({});
   } });
   let chrome: OwnedChrome | undefined, page: DevToolsPage | undefined;
-  const readRail = async (): Promise<Mark[]> => page!.evaluate(`[...document.querySelectorAll('.feed-day-rail-mark')].map(mark => ({
-    label: mark.childNodes[0].textContent, more: mark.querySelector('.feed-day-rail-more')?.textContent ?? null, name: mark.getAttribute('aria-label') }))`);
+  const readRail = async (): Promise<Mark[]> => page!.evaluate(`[...document.querySelectorAll('.mem-dayrail-mark')].map(mark => ({
+    label: mark.childNodes[0].textContent, more: mark.querySelector('.mem-dayrail-more')?.textContent ?? null, name: mark.getAttribute('aria-label') }))`);
   /** The first, second and fourth days' dates as the page formats them in `locale`. */
   const expectedLabels = (locale: string): Promise<string[]> => page!.evaluate(`[0, 1, 3].map(day =>
     new Date(window.__dayStarts[day]).toLocaleDateString(${JSON.stringify(locale)}, { month: 'short', day: 'numeric' }))`);
@@ -58,7 +58,7 @@ type Mark = { label: string; more: string | null; name: string | null };
     chrome = launchChrome(server.url.href, { remoteDebugging: true, profilePrefix: 'claude-mem-day-rail-', extraFlags: [...UNTHROTTLED_TIMER_FLAGS, '--window-size=1440,900'] });
     await withTimeout(ready, 30_000, 'Day-rail browser did not become ready');
     page = await connectToPage(chrome, server.url.href);
-    await page.evaluate(`new Promise(resolve => { const check = () => document.querySelectorAll('.feed-day-rail-mark').length ? resolve(true) : setTimeout(check, 30); check(); })`);
+    await page.evaluate(`new Promise(resolve => { const check = () => document.querySelectorAll('.mem-dayrail-mark').length ? resolve(true) : setTimeout(check, 30); check(); })`);
     await page.settle();
     expect(await page.evaluate(`document.querySelector('[data-windowed]').dataset.windowed`)).toBe('true');
 
@@ -80,6 +80,24 @@ type Mark = { label: string; more: string | null; name: string | null };
       { label: premier, more: null, name: null },
       { label: deuxieme, more: '+1', name: `${deuxieme} et 1 autre jour` },
       { label: quatrieme, more: '+2', name: `${quatrieme} et 2 autres jours` },
+    ]);
+
+    await page.evaluate(`window.__setLocale('pt-BR')`);
+    await page.settle();
+    const [primeiro, segundo, quarto] = await expectedLabels('pt-BR');
+    expect(await readRail()).toEqual([
+      { label: primeiro, more: null, name: null },
+      { label: segundo, more: '+1', name: `${segundo} e mais 1 dia` },
+      { label: quarto, more: '+2', name: `${quarto} e mais 2 dias` },
+    ]);
+
+    await page.evaluate(`window.__setLocale('ru')`);
+    await page.settle();
+    const [первый, второй, четвёртый] = await expectedLabels('ru');
+    expect(await readRail()).toEqual([
+      { label: первый, more: null, name: null },
+      { label: второй, more: '+1', name: `${второй}; дополнительных дней: 1` },
+      { label: четвёртый, more: '+2', name: `${четвёртый}; дополнительных дней: 2` },
     ]);
   } finally { page?.close(); await chrome?.close(); server.stop(true); }
 }, 60_000);

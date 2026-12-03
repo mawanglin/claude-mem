@@ -1,6 +1,6 @@
 // A read-only projection of recorded work and observation activity. A captured
 // tool call establishes its author, never the assignee or live presence.
-import { buildHumanRequests } from './request-projection.mjs';
+import { buildHumanRequests, conversationKey, originalFor } from './request-projection.mjs';
 import { goalKindOf, OWNER_GOALS_LIST, isOwnerGoalsList } from './owner-goals.mjs';
 import { buildRules } from './my-rules.mjs';
 import { buildFocusAreas, placeRequests } from './my-focus.mjs';
@@ -180,7 +180,9 @@ function launchRequest(launch) {
   return text ? { text, source: 'agent-launch', sourceId: launch.shared ? null : launch.toolUseId, url: launch.shared ? null : `/api/work-view/evidence/tool-use/${launch.toolUseId}` } : null;
 }
 
-export function buildAgentView(state, records, { now = Date.now(), workLimit = 240, activityLimit = 160, recentMs = 15 * 60 * 1000, titleCache = {}, ledger = null, onProductFile = null, workStateLabels = null } = {}) {
+export const DEFAULT_RECENT_ACTIVITY_MS = 15 * 60 * 1000;
+
+export function buildAgentView(state, records, { now = Date.now(), workLimit = 240, activityLimit = 160, recentMs = DEFAULT_RECENT_ACTIVITY_MS, titleCache = {}, ledger = null, onProductFile = null, workStateLabels = null, localFiles = true, getProjectRoot } = {}) {
   const { calls = [], observations = [], summaries = [], sessions = [], prompts = [], agentLaunches = [], agentToolActivity = [] } = records;
   const launches = readAgentLaunches(agentLaunches);
   const lastToolEpochs = new Map(agentToolActivity.map((row) => [lifecycleKey(row.platform_source, row.content_session_id, row.agent_id), Number(row.last_epoch) || 0]));
@@ -297,7 +299,8 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     const original = prompt ? { source: 'user-prompt', sourceId: prompt.id, url: `/api/work-view/evidence/prompt/${prompt.id}` } : null;
     if (summary && readableRequest(summary.request)) return { key, text: readableRequest(summary.request), source: 'session-summary-request', sourceId: summary.id, url: `/api/work-view/evidence/summary/${summary.id}`, original };
     if (prompt && readableRequest(prompt.prompt_text)) return { key, text: readableRequest(prompt.prompt_text), ...original };
-    if ((number == null || number <= 1) && readableRequest(session.user_prompt)) return { key, text: readableRequest(session.user_prompt), source: 'session-initial-request', sourceId: session.sharedOnly ? null : session.id, url: session.sharedOnly ? null : `/api/work-view/evidence/session/${session.id}` };
+    const opening = readableRequest(Object.hasOwn(session, 'sharedOpeningPrompt') ? session.sharedOpeningPrompt : session.user_prompt);
+    if ((number == null || number <= 1) && opening) return { key, text: opening, source: 'session-initial-request', sourceId: session.sharedOnly ? null : session.id, url: session.sharedOnly ? null : `/api/work-view/evidence/session/${session.id}` };
     return null;
   }
 
@@ -362,7 +365,12 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
       url: `/api/work-view/evidence/work-state/${event?.id ?? item.latestEntryId}`,
     };
     group.work.push(entry);
-    addActivity(group, { id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, kind: 'work-state', title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project, at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url });
+    // `conversationKey`: the conversation whose captured call wrote this update itself (request-projection.mjs
+    // conversationKey), so My Work's Conversation door can name the session linked to the latest work update. Null when
+    // no call links it, and when only an older write links one: the group is credited to that older write's session
+    // (`latest-linked-update-author` above), but this row is the newest write, which that session may not have made.
+    const writtenIn = session && event && linkedEvent?.id === event.id ? conversationKey(session) : null;
+    addActivity(group, { id: `work-state:${event?.id ?? item.latestEntryId}`, requestKey, conversationKey: writtenIn, kind: 'work-state', title: entry.title, detail: outcome?.text ?? progress?.text ?? next?.text ?? null, project: entry.project, at: entry.lastUpdateAt, atEpoch: entry.lastUpdateEpoch, sourceRef: entry.sourceRefs[0], url: entry.url });
   }
 
   const observationBuckets = new Map();
@@ -392,7 +400,8 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     const group = getGroup({ session, agentId: observation.agent_id, agentType: observation.agent_type, project: observation.project });
     // Validated image refs only (readAgentRecords); an image-free observation gains no key.
     const media = observation.media;
-    const observationActivity = { id: `observation:${observation.id}`, kind: 'observation', title: compactText(observation.title, 160) ?? 'Recorded observation', detail: compactText(observation.subtitle), project: observation.project, at: stamp(observation.created_at_epoch), atEpoch: observation.created_at_epoch, sourceRef: { kind: 'observation', id: observation.id }, url: `/api/work-view/evidence/observation/${observation.id}`, ...(media ? { media } : {}) };
+    // `conversationKey`: the conversation its session recorded it in, as on a work-state update above.
+    const observationActivity = { id: `observation:${observation.id}`, conversationKey: conversationKey(session), kind: 'observation', title: compactText(observation.title, 160) ?? 'Recorded observation', detail: compactText(observation.subtitle), project: observation.project, at: stamp(observation.created_at_epoch), atEpoch: observation.created_at_epoch, sourceRef: { kind: 'observation', id: observation.id }, url: `/api/work-view/evidence/observation/${observation.id}`, ...(media ? { media } : {}) };
     if (!group.isSubagent) {
       const requestKey = confirmedRequestKey(session, observation.prompt_number);
       observationBucket(group, observation, session, requestFor(session, observation.prompt_number), requestKey, mainKey(group, observation), { withSummary: true });
@@ -434,6 +443,29 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     return evidence.filter((entry) => entry.atEpoch >= lastActive).sort((a, b) => b.atEpoch - a.atEpoch)[0] ?? null;
   }
 
+  // A session whose only loaded evidence is its asks — its observations aged
+  // out of the window above and it recorded no work — still backs its request
+  // card (buildHumanRequests builds one from its prompts), so it needs its
+  // agent group: without one the card's agentIds can only stay empty, and the
+  // card falls back to "Agent not recorded" once the session ends. The group
+  // is the session's own main group, the one its observations would have made.
+  const promptsBySessionId = new Map();
+  for (const prompt of prompts) {
+    if (!promptsBySessionId.has(prompt.session_db_id)) promptsBySessionId.set(prompt.session_db_id, []);
+    promptsBySessionId.get(prompt.session_db_id).push(prompt);
+  }
+  const groupedSessionIds = new Set([...groups.values()].filter((group) => !group.isSubagent).map((group) => group.sessionId));
+  for (const session of sessions) {
+    if (session.id == null || groupedSessionIds.has(session.id)) continue;
+    // The grouping ledger ruled this conversation out as a human goal, so
+    // buildHumanRequests builds no card from its asks and no group is needed.
+    if (ledger?.groups?.ignored?.[conversationKey(session)]) continue;
+    const own = promptsBySessionId.get(session.id) ?? [];
+    if (!originalFor(session, own)) continue;
+    const group = getGroup({ session, agentId: null, agentType: null, project: session.project });
+    group.lastActivityEpoch = Math.max(group.lastActivityEpoch, session.started_at_epoch ?? 0, ...own.map((prompt) => prompt.created_at_epoch ?? 0));
+  }
+
   const agents = [...groups.values()].map((group) => {
     const { lastActivityEpoch, ...publicGroup } = group;
     const age = Math.max(0, now - lastActivityEpoch);
@@ -452,14 +484,14 @@ export function buildAgentView(state, records, { now = Date.now(), workLimit = 2
     };
   }).sort((a, b) => String(b.presence.lastActivityAt ?? '').localeCompare(String(a.presence.lastActivityAt ?? '')));
   const recentActivity = activity.sort((a, b) => b.atEpoch - a.atEpoch).slice(0, activityLimit);
-  const requestProjection = buildHumanRequests({ agents, recentActivity }, records, { titleCache, ledger, onProductFile });
-  const { focusAreas, focusAreaIdByAnchor } = buildFocusAreas(state);
+  const requestProjection = buildHumanRequests({ agents, recentActivity }, records, { titleCache, ledger, onProductFile, localFiles, getProjectRoot });
+  const { focusAreas, focusAreaIdByAnchor, subFocusIdByAnchor } = buildFocusAreas(state);
   return {
     version: 1, generatedAt: stamp(now), currentProject: state.currentProject, currentProjectScope: state.currentProjectScope,
     agents, recentActivity, goals: buildOwnerGoals(state), goalHistory: buildOwnerGoalHistory(state),
     ...buildRules(state, ledger),
     ...requestProjection,
-    focusAreas, humanRequests: placeRequests(requestProjection.humanRequests, focusAreaIdByAnchor, ledger),
+    focusAreas, humanRequests: placeRequests(requestProjection.humanRequests, focusAreaIdByAnchor, ledger, subFocusIdByAnchor),
     coverage: { workRows: candidates.length, workLimit, linkedWork, ownerWork, unattributedWork, observations: observations.length, observationLimit: 300, summaries: summaries.length, livePresenceAvailable: false, summaryMethod: 'bounded-recorded-text', fullHistoryUrl: '/viewer' },
   };
 }
@@ -535,6 +567,7 @@ export function buildOwnerGoalHistory(state) {
 
 export function readEvidence(database, kind, id) {
   if (!Number.isSafeInteger(id) || id < 1) return null;
+  if (database.readEvidence) return database.readEvidence(kind, id);
   const queries = {
     'work-state': 'SELECT id, project, list_name, fields, created_at_epoch FROM work_state_entries WHERE id = ?',
     observation: 'SELECT id, project, title, subtitle, narrative, created_at_epoch FROM observations WHERE id = ?',

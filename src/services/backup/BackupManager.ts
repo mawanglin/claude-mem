@@ -1,9 +1,10 @@
 import { basename, join } from 'path';
-import { existsSync, mkdirSync, readdirSync, renameSync, statSync, statfsSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, renameSync, statSync, statfsSync, unlinkSync } from 'fs';
 import { DB_PATH, paths } from '../../shared/paths.js';
 import { logger } from '../../utils/logger.js';
 import { runSqliteFileJob } from './sqlite-file-job.js';
 import { listSnapshotNames, readPendingRestore } from './snapshot-files.js';
+import { removePartialSnapshots } from './snapshot-staging.js';
 
 /** Settings keys BackupManager reads (subset of SettingsDefaults). */
 export interface BackupSettingKeys {
@@ -54,8 +55,16 @@ const DEFAULT_INITIAL_DELAY_MS = 5 * 60_000;
 // Node and Bun turn delays above the signed 32-bit limit into 1 ms.
 const MAX_TIMER_DELAY_MS = 2_147_483_647;
 
-/** A snapshot still being written, or left behind by a crash mid-write. */
-const PARTIAL_SNAPSHOT_PATTERN = /^claude-mem-\d{4}-\d{2}-\d{2}T\d{2}-\d{2}-\d{2}-\d{3}Z\.db\.partial(-wal|-shm|-journal)?$/;
+/**
+ * The 1-hour floor the settings write path enforces (SettingsRoutes): every
+ * snapshot is a full VACUUM INTO copy of the database, and the floor caps
+ * that I/O at 24 full copies a day. settings.json is hand-editable, so the
+ * read side keeps the floor too: an out-of-range interval must not turn the
+ * schedule into back-to-back full-database copies. There is deliberately no
+ * ceiling here — a hand-edited monthly cadence is a supported scenario
+ * (backup-long-cadence), and armTimer chains timer-sized steps for it.
+ */
+const BACKUP_INTERVAL_FLOOR_HOURS = 1;
 
 /**
  * Automatic local SQLite snapshots with retention.
@@ -93,9 +102,25 @@ export class BackupManager {
   private nextRunAt: number | null = null;
 
   constructor(settings: BackupSettingKeys, options: BackupManagerOptions = {}) {
-    const intervalMs = Number.parseFloat(settings.CLAUDE_MEM_BACKUP_INTERVAL_HOURS ?? '') * 3_600_000;
-    this.intervalMs = Number.isFinite(intervalMs) && intervalMs > 0 ? intervalMs : 24 * 3_600_000;
+    const rawIntervalHours = settings.CLAUDE_MEM_BACKUP_INTERVAL_HOURS ?? '';
+    const intervalHours = rawIntervalHours === '' ? NaN : Number.parseFloat(rawIntervalHours);
+    // Fractional hours stay legal down to the floor (the write path accepts 1.5 =
+    // 90 minutes); below it the value is clamped, not rejected, because the
+    // clamped schedule is the closest safe version of what was asked for.
+    if (Number.isFinite(intervalHours) && intervalHours > 0 && intervalHours < BACKUP_INTERVAL_FLOOR_HOURS) {
+      logger.warn('BACKUP', `CLAUDE_MEM_BACKUP_INTERVAL_HOURS below ${BACKUP_INTERVAL_FLOOR_HOURS} clamped to the write path's floor`, {
+        value: rawIntervalHours,
+        clampedToHours: BACKUP_INTERVAL_FLOOR_HOURS,
+      });
+    }
+    const intervalMs = Number.isFinite(intervalHours) && intervalHours > 0
+      ? Math.max(intervalHours, BACKUP_INTERVAL_FLOOR_HOURS) * 3_600_000
+      : 24 * 3_600_000;
+    this.intervalMs = intervalMs;
     const retain = Number.parseInt(settings.CLAUDE_MEM_BACKUP_RETAIN_COUNT ?? '', 10);
+    // No ceiling on the read side: applyRetention deletes every snapshot past
+    // retainCount, so clamping a hand-set count would delete backups the user
+    // chose to keep.
     this.retainCount = Number.isFinite(retain) && retain > 0 ? retain : 7;
     this.dbPath = options.dbPath ?? DB_PATH;
     this.backupsDir = options.backupsDir ?? paths.backups();
@@ -175,6 +200,7 @@ export class BackupManager {
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
     mkdirSync(this.backupsDir, { recursive: true });
+    removePartialSnapshots(this.backupsDir);
     this.assertDiskSpace(sourceBytes);
     const createdAt = this.now();
     const ts = new Date(createdAt).toISOString().replace(/[:.]/g, '-');
@@ -184,7 +210,6 @@ export class BackupManager {
     // renamed only once verified, so status, list, retention and restore
     // never see an unfinished snapshot.
     const partialPath = `${backupPath}.partial`;
-    this.removePartialSnapshots();
     try {
       await runSqliteFileJob({ kind: 'snapshot', source: this.dbPath, target: partialPath }, signal);
       signal.throwIfAborted();
@@ -340,13 +365,6 @@ export class BackupManager {
     const free = bavail * bsize;
     if (free < required) {
       throw new Error(`Insufficient disk for backup snapshot (free=${free}, required=${required})`);
-    }
-  }
-
-  /** Leftovers of a snapshot interrupted by a crash or kill. */
-  private removePartialSnapshots(): void {
-    for (const entry of readdirSync(this.backupsDir, { withFileTypes: true })) {
-      if (entry.isFile() && PARTIAL_SNAPSHOT_PATTERN.test(entry.name)) unlinkSync(join(this.backupsDir, entry.name));
     }
   }
 

@@ -11,9 +11,11 @@ import { Database } from 'bun:sqlite';
 import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { CANONICAL_CLOUD_SYNC_HUB_URL } from '../../../src/shared/SettingsDefaultsManager.js';
 import { SessionStore } from '../../../src/services/sqlite/SessionStore.js';
 import {
   CloudSync,
+  getNativeContentOperation,
   HubHttpError,
   hubRetryAfterMs,
   parseContentBatchSize,
@@ -25,6 +27,7 @@ import {
   type CloudSyncSettingKeys,
   type CloudSyncOptions,
 } from '../../../src/services/sync/CloudSync.js';
+import { readSyncQueueInventory } from '../../../src/services/sync/SyncQueueEvidence.js';
 import { PROMPT_TEXT_MAX_BYTES, PROMPT_TRUNCATION_MARKER } from '../../../src/services/sync/prompt-text-clamp.js';
 import { buildContentOperation, buildMutationOperation, stableDocumentId } from '../../../src/services/sync/CanonicalContent.js';
 import { SyncApply } from '../../../src/services/sync/SyncApply.js';
@@ -998,6 +1001,81 @@ describe('CloudSync', () => {
     db.prepare('UPDATE user_prompts SET synced_at = -1 WHERE id = 1').run();
     new SessionStore(db);
     expect(db.prepare('SELECT synced_at FROM user_prompts WHERE id = 1').get()).toEqual({ synced_at: -1 });
+  });
+
+  it('keeps setup-history prompts local across pairing, frozen retries and selected history', async () => {
+    const secret = 'Historical ask from setup import';
+    seedPrompt(secret, 1);
+    seedPrompt('New live hook ask', 2);
+    seedPrompt('New live agent ask', 3);
+    const device = 'device-fixture';
+    const legacy = getNativeContentOperation(db, 'prompt', '1', device)!;
+    const insert = db.prepare(`INSERT INTO sync_content_outbox
+      (entity_id, kind, origin_local_id, entity_rev, body, operation_sha256, deleted, created_at_epoch)
+      VALUES (?, 'prompt', ?, ?, ?, ?, 0, 1)`);
+    const record = JSON.parse(legacy.operation.body);
+    insert.run(record.id, '1', legacy.revision, legacy.operation.body, legacy.operation.operation_sha256);
+    const missing = buildContentOperation({ kind: 'prompt', originDeviceId: device, originLocalId: '77',
+      entityRev: '3', payload: record.payload });
+    insert.run(stableDocumentId('prompt', device, '77'), '77', '3', missing.body, missing.operation_sha256);
+    db.exec(`UPDATE user_prompts SET native_prompt_id='transcript:turn-1' WHERE id=1;
+      UPDATE user_prompts SET native_prompt_id='live:turn-3' WHERE id=3;
+      INSERT INTO sync_launch_exclusions(kind,origin_local_id,through_rev) VALUES ('prompt','1','1'), ('prompt','2','1')`);
+
+    const { impl, calls } = makeFetchMock();
+    const sync = makeCloudSync(impl);
+    const inventory = readSyncQueueInventory(db, { deviceId: device, workStateSupported: true, sharedWorkWritesEnabled: true });
+    expect(inventory.kinds.prompt.eligiblePending).toBe(2);
+    expect(sync.status().pending.prompts).toBe(2);
+    expect(getNativeContentOperation(db, 'prompt', '1', device)).toBeNull();
+    const preview = sync.recovery.preview({ project: 'unknown', kinds: ['prompt'], from: '2025-01-01T00:00:00Z', to: '2026-01-01T00:00:00Z' });
+    expect(preview.items.map(item => item.originLocalId)).toEqual(['2']);
+    await sync.flush();
+    expect(sync.status().lastError).toBeNull();
+    const ops = calls.flatMap(call => call.wireParsed?.ops ?? []).map(op => JSON.parse(op.body));
+    expect(ops.filter(op => !op.deleted).map(op => op.payload.prompt_text)).toEqual(['New live hook ask', 'New live agent ask']);
+    expect(ops.find(op => op.origin_local_id === '77')).toMatchObject({ deleted: true, payload: null, entity_rev: '4' });
+    expect(JSON.stringify(calls)).not.toContain(secret);
+    expect(db.prepare('SELECT prompt_text, synced_at FROM user_prompts WHERE id=1').get()).toEqual({ prompt_text: secret, synced_at: null });
+    expect(sync.status().pending.prompts).toBe(0);
+  });
+
+  it('publishes only the explicitly selected turn to the approved account, even after a frozen retry', async () => {
+    const turn = (id: string) => ({ platformSource: 'codex', contentSessionId: 'workspace-session', project: 'sample',
+      nativePromptId: id, promptText: id + ' prompt', createdAtEpoch: Date.now(), claimedHookRowIds: new Set<number>(), hookMatchWindowMs: 1000 });
+    const selected = turn('selected');
+    store.importTranscriptUserPrompt(selected);
+    store.importTranscriptUserPrompt(turn('unselected'));
+    db.exec("UPDATE user_prompts SET synced_at=1; INSERT INTO sync_launch_exclusions VALUES ('prompt','1','1'), ('prompt','2','1')");
+    const id = store.importWorkspaceSyncPrompt(selected, 'user-42')!;
+    expect(store.workspacePromptSyncCounts(new Set([id]))).toEqual({ queued: 1, confirmed: 0, failed: 0 });
+    expect(db.query("SELECT origin_local_id FROM sync_launch_exclusions WHERE kind='prompt'").all()).toEqual([{origin_local_id:'2'}]);
+    const personalHub = { CLAUDE_MEM_CLOUD_SYNC_HUB_URL: CANONICAL_CLOUD_SYNC_HUB_URL };
+    const offline = makeCloudSync(makeFetchMock(() => new Error('offline')).impl, personalHub, { backoffInitialMs: 60_000 });
+    await offline.flush();
+    offline.stop();
+    expect(db.query("SELECT COUNT(*) AS n FROM sync_content_outbox WHERE kind='prompt'").get()).toEqual({ n: 1 });
+    const custom = makeFetchMock();
+    const customHub = makeCloudSync(custom.impl);
+    expect(customHub.workspaceSyncAccount()).toBe('');
+    expect(customHub.recoveryFlags().workspaceAccount).toBe('');
+    await customHub.flush();
+    expect(custom.calls).toHaveLength(0);
+    const other = makeFetchMock();
+    await makeCloudSync(other.impl, { ...personalHub, CLAUDE_MEM_CLOUD_SYNC_USER_ID: 'other-account' }).flush();
+    expect(other.calls).toHaveLength(0);
+
+    const hub = makeFetchMock();
+    const sync = makeCloudSync(hub.impl, personalHub);
+    await sync.flush();
+    expect(hub.calls.flatMap(call => call.parsed.ops).map(op => op.body.prompt_text)).toEqual(['selected prompt']);
+    expect(store.workspacePromptSyncCounts(new Set([id]))).toEqual({ queued: 0, confirmed: 1, failed: 0 });
+    expect(store.importWorkspaceSyncPrompt(selected, 'user-42')).toBe(id);
+    await sync.flush();
+    expect(hub.calls).toHaveLength(1);
+    expect(() => store.importWorkspaceSyncPrompt({ ...selected, promptText: 'Changed body' }, 'user-42')).toThrow();
+    sync.queueDelete('prompt', String(id));
+    expect(store.importWorkspaceSyncPrompt(selected, 'user-42')).toBeNull();
   });
 
   it('cuts a prompt that fits as raw bytes but not once JSON-escaped', async () => {

@@ -44,7 +44,7 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   // user code (those never enter any event property).
   'stage',
   // phase is the installer OAuth pairing phase, a closed enum
-  // (login | enrollment | deferred) on installer_oauth_timeout and
+  // (login | enrollment) on installer_oauth_timeout and
   // installer_oauth_start_failed.
   'phase',
   'install_method',
@@ -237,7 +237,7 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
     ...['ok', 'error', 'excluded', 'disabled', 'unknown'].map(outcome => `${source}_${operation}_${outcome}_count`),
   ])),
   // work_view_opened / work_view_switched — which My Work viewer page is on
-  // screen, as the viewer's own closed page ids (setup | work | rules | suggested | past-focus).
+  // screen, as the viewer's own closed page ids (WORK_VIEW_USAGE_VIEWS in src/shared/work-view-pages.ts).
   // Never a request title, prompt, observation, file path, or search text.
   'view',
   'previous_view',
@@ -245,6 +245,10 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   // plus a hostname (no path, no user). Local is the worker; hosted is work.cmem.ai.
   'viewer_host',
   'hostname',
+  // work_view_hosted_plans_viewed — the Cloud Sync plan setup kept, as the setup
+  // funnel's closed enum (cloud_sync_monthly | cloud_sync_annual). Never a price,
+  // an account, or a checkout link.
+  'cloud_sync_offer',
   // auto_update_applied / auto_update_failed (src/services/auto-update/auto-update-apply.ts):
   // from_version and to_version are claude-mem release versions, failure_stage
   // and restore_result the supervisor's own closed enums
@@ -254,6 +258,51 @@ export const ALLOWED_PROPERTY_KEYS: Set<string> = new Set([
   'to_version',
   'failure_stage',
   'restore_result',
+  // corpus_used / feature_used / mcp_tool_used / cli_command / messages_*.
+  // Closed enums, counts and booleans. Never a corpus name, question, answer,
+  // project, path, phone number, contact name or message.
+  'corpus_action',
+  'feature',
+  'transport',
+  'has_project',
+  'has_types',
+  'has_concepts',
+  'has_files',
+  'has_query',
+  'has_date_range',
+  'has_description',
+  'type_count',
+  'concept_count',
+  'file_count',
+  'requested_limit',
+  'token_estimate',
+  'was_primed',
+  'forced',
+  'previous_observation_count',
+  'primed_count',
+  'observations_sent',
+  'observations_matching',
+  'observations_in_corpus',
+  'observations_truncated',
+  'question_length',
+  'source',
+  'message_count',
+  'is_group',
+  'chat_count',
+  'group_count',
+  'direct_count',
+  'focused_count',
+  'windows_sent',
+  'windows_skipped',
+  'include_direct',
+  'has_focus',
+  'has_default_focus',
+  'dry_run',
+  'contact_count',
+  'line_count',
+  'setting',
+  'worker_reachable',
+  'access',
 ]);
 
 const MAX_STRING_LENGTH = 200;

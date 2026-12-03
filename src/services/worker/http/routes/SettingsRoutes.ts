@@ -18,7 +18,7 @@ import { parseContextCountValue } from '../../../../shared/context-count.js';
 import { OPENROUTER_REASONING_EFFORTS, parseOpenRouterReasoningEffort } from '../../OpenRouterProvider.js';
 import { parseOpenAICompatReasoning } from '../../reasoning-budget.js';
 import { parseProviderBySource } from '../../../../shared/provider-by-source.js';
-import { QUOTA_FALLBACK_OPTIONS } from '../../../../ui/provider-options.js';
+import { OPENAI_COMPAT_REASONING_EFFORTS, parseOpenAICompatReasoningEffort, QUOTA_FALLBACK_OPTIONS } from '../../../../ui/provider-options.js';
 import { CODEX_REASONING_EFFORTS, isCodexReasoningEffort } from '../../CodexProvider.js';
 import { emitContextInvalidation, noteUserSettingsSaved } from '../../../../shared/context-invalidation.js';
 import { WORK_VIEW_AGENT_CHOICES } from '../../../work-view/refresh-task.js';
@@ -150,11 +150,23 @@ export const FILE_ONLY_SETTING_KEYS = new Set([
   'CLAUDE_MEM_CHROMA_UVX_PATH',
   'CLAUDE_MEM_DATA_DIR',
   'CLAUDE_MEM_WORKER_HOST',
+  // The port is a bind-time setting: the running worker binds once at startup
+  // and never rebinds. If a save over HTTP switched it, short-lived hook
+  // processes would resolve the new port, find nothing listening, and
+  // ensureWorkerAliveOnce() would spawn a SECOND worker on the same
+  // CLAUDE_MEM_DATA_DIR — two processes writing one SQLite database and
+  // Chroma index, while the open viewer still talks to the old port. Same
+  // boundary as CLAUDE_MEM_WORKER_HOST: edit settings.json, restart the worker.
+  'CLAUDE_MEM_WORKER_PORT',
   'CLAUDE_MEM_AUTO_UPDATE',
   'CLAUDE_MEM_AUTO_UPDATE_PROMOTED_RELEASE_URL',
   'CLAUDE_MEM_OPENROUTER_BASE_URL',
   'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
   'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
+  // The per-session endpoint map is a destination (and a model translation)
+  // setting, like the two above: the viewer and POST /api/settings may not
+  // point a session's observer at another host or id. File/env only.
+  'CLAUDE_MEM_OPENAI_COMPAT_SESSION_ENDPOINTS',
   'CLAUDE_MEM_LOCAL_API_TOKEN',
   // It decides which host receives that token, so it is part of the same boundary:
   // a caller that could point it at its own host over HTTP would only have to wait
@@ -312,13 +324,13 @@ export class SettingsRoutes extends BaseRouteHandler {
       'CLAUDE_MEM_MODEL',
       'CLAUDE_MEM_CONTEXT_OBSERVATIONS',
       'CLAUDE_MEM_SESSION_START_INCLUDE_ALL_SOURCES',
-      'CLAUDE_MEM_WORKER_PORT',
       'CLAUDE_MEM_PROVIDER',
       'CLAUDE_MEM_PROVIDER_BY_SOURCE',
       'CLAUDE_MEM_OBSERVER_ENABLED',
       // The viewer's "Keep images" switch. Inference stays file/env only: it
       // sends images to a paid model and has no switch.
       'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED',
+      'CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS',
       'CLAUDE_MEM_CODEX_MODEL',
       'CLAUDE_MEM_CODEX_REASONING_EFFORT',
       'CLAUDE_MEM_CLAUDE_AUTH_METHOD',
@@ -334,7 +346,9 @@ export class SettingsRoutes extends BaseRouteHandler {
       // Destination and credentials are file/env only. The viewer may still
       // choose the model and reasoning policy for the configured endpoint.
       'CLAUDE_MEM_OPENAI_COMPAT_MODEL',
+      'CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL',
       'CLAUDE_MEM_OPENAI_COMPAT_REASONING',
+      'CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT',
       'CLAUDE_MEM_OPENROUTER_REASONING_EFFORT',
       'CLAUDE_MEM_OBSERVER_CONTEXT_WINDOW',
       'CLAUDE_MEM_OBSERVER_MAX_OUTPUT_TOKENS',
@@ -434,7 +448,7 @@ export class SettingsRoutes extends BaseRouteHandler {
   });
 
   private validateSettings(settings: any): { valid: boolean; error?: string } {
-    for (const key of ['CLAUDE_MEM_OBSERVER_ENABLED', 'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED'] as const) {
+    for (const key of ['CLAUDE_MEM_OBSERVER_ENABLED', 'CLAUDE_MEM_MEDIA_CAPTURE_ENABLED', 'CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS'] as const) {
       if (settings[key] !== undefined && !['true', 'false'].includes(settings[key])) {
         return { valid: false, error: `${key} must be "true" or "false"` };
       }
@@ -648,6 +662,12 @@ export class SettingsRoutes extends BaseRouteHandler {
     if (settings.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT
       && !parseOpenRouterReasoningEffort(settings.CLAUDE_MEM_OPENROUTER_REASONING_EFFORT)) {
       return { valid: false, error: `CLAUDE_MEM_OPENROUTER_REASONING_EFFORT must be empty or one of: ${OPENROUTER_REASONING_EFFORTS.join(', ')}` };
+    }
+
+    if (settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT !== undefined
+      && !(typeof settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT === 'string' && settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT.trim() === '')
+      && !parseOpenAICompatReasoningEffort(settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT)) {
+      return { valid: false, error: `CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT must be empty or one of: ${OPENAI_COMPAT_REASONING_EFFORTS.join(', ')}` };
     }
 
     if (settings.CLAUDE_MEM_OPENAI_COMPAT_REASONING !== undefined

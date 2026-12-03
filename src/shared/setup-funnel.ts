@@ -1,4 +1,9 @@
-/** Closed, content-free contract for the local installer's actual screens. */
+/**
+ * Closed, content-free contract for the local installer's screens. `savings` (the hosted upsell) is no longer a setup
+ * screen: the page never routes to it (setup-flow.ts RoutedSetupStep). It stays in this list because the worker's
+ * event check below takes the list from here and events already sent name it. Work View's hosted offer comes after
+ * setup, so it counts its "See plans and pricing" click as a usage event instead (usage.ts sendHostedPlansViewed).
+ */
 export const SETUP_STEPS = ['install', 'scan', 'reveal', 'choice', 'checkout', 'savings', 'finish-setup', 'import', 'launch', 'workspace'] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
 
@@ -19,6 +24,9 @@ export const SETUP_CLOUD_SYNC_OFFERS = ['cloud_sync_monthly', 'cloud_sync_annual
 export type SetupCloudSyncOffer = (typeof SETUP_CLOUD_SYNC_OFFERS)[number];
 /** Older servers must not silently substitute their bundled Pro checkout. */
 export const CLOUD_SYNC_SETUP_CONTRACT = 1 as const;
+export const PRIVATE_WORK_VIEW_URL = 'https://cmem.ai/work';
+/** Billing, cancel, card, plan and synced devices live on cmem.ai's account page. */
+export const CMEM_ACCOUNT_URL = 'https://cmem.ai/account';
 export const DEFAULT_CLOUD_SYNC_OFFER: SetupCloudSyncOffer = 'cloud_sync_monthly';
 export const CLOUD_SYNC_OFFER_TERMS: Record<SetupCloudSyncOffer, { interval: 'month' | 'year'; cents: number; trialDays: number }> = {
   cloud_sync_monthly: { interval: 'month', cents: 1200, trialDays: 30 },
@@ -45,6 +53,12 @@ export type SetupInstallerStage = (typeof SETUP_INSTALLER_STAGES)[number];
  */
 export type SetupCheckoutState = 'requested' | 'waiting' | 'paid' | 'failed';
 
+/**
+ * The device code cmem.ai issues with a pairing: XXXX-XXXX from ABCDEFGHJKMNPQRSTVWXYZ23456789. One definition for
+ * the installer's check of cmem.ai's answer and the worker's check of what the installer reports.
+ */
+export const SETUP_DEVICE_CODE_PATTERN = /^[A-HJ-KM-NP-TV-Z2-9]{4}-[A-HJ-KM-NP-TV-Z2-9]{4}$/;
+
 /** The funnel shows until `complete`, for new installs and upgrades alike. */
 export type SetupStatus = 'pending' | 'complete';
 
@@ -55,12 +69,14 @@ export type SetupStatus = 'pending' | 'complete';
  *                                       │                    └→ done        (the person keeps the prompts local)
  *                                       ├→ uploading → done                 (no prompts, so nothing to ask about)
  *                                       └→ done                             (no extractor is set)
- *   reading, checking, saving, awaiting-consent, uploading → failed
+ *   saving → organizing → done, or awaiting-consent if the owner's inference cannot finish
+ *   organizing → done also when the wait limit passes: the refresh then runs in the background
+ *   reading, checking, saving, organizing, awaiting-consent, uploading → failed
  *   done, failed → reading                                                  (the next start)
  *
  * `checking` is entered only when the transcript scan reports it.
  */
-export type SetupScanPhase = 'idle' | 'reading' | 'checking' | 'saving' | 'awaiting-consent' | 'uploading' | 'done' | 'failed';
+export type SetupScanPhase = 'idle' | 'reading' | 'checking' | 'saving' | 'organizing' | 'awaiting-consent' | 'uploading' | 'done' | 'failed';
 
 /**
  * The history upload (services/setup/history-import.ts, the only writer):
@@ -93,6 +109,8 @@ export const HISTORY_IMPORT_BATCH = 100;
  * 1M-context call. Cloud enforces this against both compressed and uncompressed bytes, plus its offline 400k-token
  * budget. One definition for the worker's refusal (hosted-intent.ts) and the consent step's warning. */
 export const INTENT_MAX_UPLOAD_BYTES = 2 * 1024 * 1024;
+/** `view_hosted_plans`: a click on "See plans and pricing" on the savings screen, which setup no longer shows; events
+ * already sent name it. Work View's hosted offer counts the same click as `work_view_hosted_plans_viewed` (usage.ts). */
 export const SETUP_ACTIONS = ['choose_memory', 'choice_committed', 'open_checkout', 'view_hosted_plans', 'start_import', 'skip_import', 'retry_scan', 'upload_allowed', 'upload_skipped'] as const;
 export type SetupAction = (typeof SETUP_ACTIONS)[number];
 export const SETUP_ERRORS = ['scan_failed', 'scan_retry_failed', 'upload_consent_failed', 'upload_too_large', 'usage_preference_failed', 'choice_failed', 'checkout_failed', 'installer_failed', 'import_failed', 'complete_failed'] as const;

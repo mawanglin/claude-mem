@@ -1,11 +1,15 @@
 // Portable facts for My Work. Shared records carry stable origin/conversation
 // identities; SQLite row numbers and local file locations stay on their device.
-import { conversationKey, requestText } from './request-projection.mjs';
+import { conversationKey, copiesOpeningAsk, requestText } from './request-projection.mjs';
 import { productsFromToolUse, productsFromObservation, productsFromDeliverable, mergeProducts, safeWebUrl, localProductId, servableFile, bucketFileAvailable, copyCoversSource } from './work-product.mjs';
 import { createHumanCopyInput, humanCopyFingerprint, validateHumanCopy } from './human-copy.mjs';
+import { syncablePromptSql, workspaceAccountSql } from '../prompt-import/transcript-origin.mjs';
 import { isIP } from 'node:net';
 import { basename } from 'node:path';
 import { isSharedReviewValue } from './shared-review-value.mjs';
+import { isReviewStackKind } from '../../shared/review-stack.js';
+import { isReviewStackValue } from './review-stack-schema.js';
+import { PROGRESS_STATES } from './progress-states.mjs';
 
 const TABLES = { observation: 'observations', summary: 'session_summaries', prompt: 'user_prompts', 'work-state': 'work_state_entries' };
 const SOURCE_KINDS = { 'user-prompt': 'prompt', 'session-summary-request': 'summary', 'session-summary': 'summary', 'session-initial-request': 'session', 'work-state': 'work-state', observation: 'observation' };
@@ -63,7 +67,7 @@ const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype', 'path', 
 const string = (value, max = 12000) => typeof value === 'string' && value.length <= max;
 const optional = (value, check) => value == null || check(value);
 const date = value => string(value, 40) && Number.isFinite(Date.parse(value));
-const epoch = value => typeof value === 'number' && Number.isFinite(value) && value >= 0;
+const epoch = value => typeof value === 'number' && value >= 0 && Number.isFinite(new Date(value).getTime());
 const list = (value, check, max = 512) => Array.isArray(value) && value.length <= max && value.every(check);
 const preferenceKinds = ['directive', 'correction', 'praise', 'frustration'];
 const quote = value => object(value) && string(value.quote, 4000) && optional(value.at, date);
@@ -97,6 +101,7 @@ const sharedProduct = value => object(value) && string(value.kind, 80) && string
 
 /** Invalid domain values reject the complete batch before it becomes visible. */
 export function isSharedProjectionValue(kind, key, value, deleted = false, writer = undefined) {
+  if (isReviewStackKind(kind)) return isReviewStackValue(kind, key, value, deleted);
   if (kind === 'review') return isSharedReviewValue(kind, key, value, deleted);
   const groupKey = /^g_[a-f0-9]{12}$/.test(key);
   const knownKey = kind === 'group' || kind === 'progress' ? groupKey
@@ -127,7 +132,7 @@ export function isSharedProjectionValue(kind, key, value, deleted = false, write
       && suggestion.requestId === key && optional(suggestion.confidence, score => typeof score === 'number' && score >= 0 && score <= 1)
       && optional(suggestion.evidence, evidence => string(evidence, 4000)) && optional(suggestion.status, status => ['open', 'joined', 'declined', 'dismissed'].includes(status))));
   if (kind === 'progress') return value.groupId === key
-    && ['shipped', 'in-progress', 'stalled', 'abandoned', 'unknown'].includes(value.state)
+    && PROGRESS_STATES.includes(value.state)
     && Number.isInteger(value.percent) && value.percent >= 0 && value.percent <= 100
     && ['summary', 'narrative', 'title'].every(key => optional(value[key], text => string(text, 12000)))
     && ['startedAt', 'shippedAt', 'lastActivityAt', 'reviewedThrough', 'checkedAt', 'changedAt'].every(key => optional(value[key], date))
@@ -135,7 +140,9 @@ export function isSharedProjectionValue(kind, key, value, deleted = false, write
     && optional(value.preferences, preferences => list(preferences, preference, 100))
     && optional(value.readings, readings => list(readings, item => object(item) && date(item.at) && Number.isInteger(item.percent) && item.percent >= 0 && item.percent <= 100, 100))
     && optional(value.reviewedConversations, keys => list(keys, conversation)) && optional(value.coercedFields, fields => list(fields, field => string(field, 200)))
-    && optional(value.evidence, evidence) && optional(value.outcome, outcome);
+    && optional(value.evidence, evidence) && optional(value.outcome, outcome)
+    // 200: the writer's cap for ownerMove.what (request-groups.mjs validateProgress, the milestone text cap).
+    && optional(value.ownerMove, move => object(move) && string(move.what, 200) && move.what.trim().length > 0 && optional(move.since, date));
   if (kind === 'story') return optional(value.narrative, narrative => string(narrative, 48000)) && list(value.preferences, preference, 100)
     && optional(value.writtenAt, date) && optional(value.generatedAt, at => date(at) || epoch(at)) && optional(value.source, source => string(source, 80));
   if (kind === 'refresh') return value.originDeviceId === key && ['idle', 'running', 'ok', 'failed', 'waiting-for-agent'].includes(value.state)
@@ -173,6 +180,7 @@ function get(database, sql, args) {
 /** The identity's row component belongs to its origin, never the receiver. */
 export function stableEvidenceRef(database, kind, id, deviceId) {
   if (id == null) return null;
+  if (database.stableEvidenceRef) return database.stableEvidenceRef(kind, id);
   if (kind === 'session') {
     const row = get(database, 'SELECT platform_source, content_session_id FROM sdk_sessions WHERE id = ?', [id]);
     const key = conversationKey(row);
@@ -193,6 +201,7 @@ export function stableEvidenceRef(database, kind, id, deviceId) {
 
 export function resolveEvidenceRef(database, ref, deviceId) {
   if (!ref || typeof ref !== 'object') return null;
+  if (database.resolveEvidenceRef) return database.resolveEvidenceRef(ref);
   if (ref.kind === 'session') {
     let tuple;
     try { tuple = JSON.parse(ref.conversation); } catch { return null; }
@@ -302,6 +311,20 @@ function groupRecords(rows, keyOf) {
 export function buildSharedProjectionUpdates(database, { ledger, records = {}, view = {}, deviceId, copyEntries = {} } = {}) {
   if (!deviceId) return [];
   decorateSharedView(view, { database, deviceId, records });
+  // Personal history grants do not authorize disclosure through a shared Work View.
+  const accountSql = database ? workspaceAccountSql(database) : undefined;
+  const liveOpenings = new Map();
+  const liveOpening = key => {
+    if (!conversation(key)) return null;
+    if (!liveOpenings.has(key)) {
+      const [, platform, contentId] = JSON.parse(key);
+      const prompt = get(database, `SELECT p.prompt_text FROM sdk_sessions s JOIN user_prompts p ON p.session_db_id = s.id
+        WHERE s.platform_source = ? AND s.content_session_id = ? AND p.prompt_text = s.user_prompt
+          AND p.origin_device_id IS NULL AND ${syncablePromptSql('p.native_prompt_id', accountSql)} LIMIT 1`, [platform, contentId]);
+      liveOpenings.set(key, requestText(prompt?.prompt_text));
+    }
+    return liveOpenings.get(key);
+  };
   const updates = [];
   const add = (kind, key, value) => updates.push({ kind, key, value });
   for (const [id, group] of Object.entries(ledger?.groups?.groups ?? {})) {
@@ -309,11 +332,21 @@ export function buildSharedProjectionUpdates(database, { ledger, records = {}, v
     const suggestions = Object.fromEntries(Object.entries(ledger.groups.suggestions ?? {}).filter(([, suggestion]) => suggestion.requestId === id)
       .map(([key, value]) => [key, pick(value, ['requestId', 'confidence', 'evidence', 'judge', 'at', 'status', 'resolvedAt'])]));
     const portableGroup = pick(group, ['title', 'anchor', 'projectRoot', 'rootNamed', 'product', 'links', 'decidedAt']);
-    if (group.anchorAsk) portableGroup.anchorAsk = pick(group.anchorAsk, ['text', 'source', 'sourceId', 'url', 'promptNumber', 'atEpoch']);
+    const ask = group.anchorAsk;
+    if (ask) {
+      let text = ask.source === 'session-summary-request' ? ask.text : null;
+      if (ask.source === 'user-prompt') {
+        const prompt = get(database, `SELECT prompt_text FROM user_prompts WHERE id = ? AND origin_device_id IS NULL
+          AND ${syncablePromptSql('native_prompt_id', accountSql)}`, [ask.sourceId]);
+        text = requestText(prompt?.prompt_text);
+      } else if (ask.source === 'session-initial-request') text = liveOpening(group.anchor);
+      if (text && text === ask.text) portableGroup.anchorAsk = pick(ask, ['text', 'source', 'sourceId', 'url', 'promptNumber', 'atEpoch']);
+      else if (copiesOpeningAsk(portableGroup.title, ask.text)) portableGroup.title = 'Untitled request';
+    }
     add('group', id, portableWorkValue(database, { group: portableGroup, members, suggestions }, deviceId));
   }
   for (const [key, ignored] of Object.entries(ledger?.groups?.ignored ?? {})) add('ignored', key, portableWorkValue(database, ignored, deviceId));
-  for (const [id, progress] of Object.entries(ledger?.progress ?? {})) add('progress', id, portableWorkValue(database, pick(progress, ['groupId', 'state', 'percent', 'startedAt', 'shippedAt', 'lastActivityAt', 'summary', 'narrative', 'milestones', 'preferences', 'outcome', 'evidence', 'reviewedThrough', 'reviewedConversations', 'coercedFields', 'checkedAt', 'changedAt', 'readings', 'title']), deviceId));
+  for (const [id, progress] of Object.entries(ledger?.progress ?? {})) add('progress', id, portableWorkValue(database, pick(progress, ['groupId', 'state', 'percent', 'startedAt', 'shippedAt', 'lastActivityAt', 'summary', 'narrative', 'milestones', 'preferences', 'outcome', 'ownerMove', 'evidence', 'reviewedThrough', 'reviewedConversations', 'coercedFields', 'checkedAt', 'changedAt', 'readings', 'title']), deviceId));
   if (ledger?.story) add('story', 'current', portableWorkValue(database, pick(ledger.story, ['narrative', 'preferences', 'writtenAt', 'generatedAt', 'source']), deviceId));
   if (ledger?.refresh) {
     const fields = ['state', 'reason', 'agent', 'result', 'startedAt', 'finishedAt', 'checkedAt'];
@@ -390,7 +423,10 @@ export function buildSharedProjectionUpdates(database, { ledger, records = {}, v
     const sessionValue = Object.fromEntries(sessionFields.map(field => [field, clean(session[field])]));
     sessionValue.project = sharedProjectKey(sessionValue.project);
     const rejectedOpening = prompts.some(prompt => ledger?.agentWrittenPromptIds?.has(prompt.id) && (prompt.prompt_number === 1 || prompt.prompt_text === session.user_prompt));
-    sessionValue.user_prompt = rejectedOpening ? null : requestText(session.user_prompt, 1200);
+    // Older sessions also stored the imported opening as an untagged string.
+    // The raw prompt may have since been deleted. Only a live source proves
+    // this session copy eligible, independently of the bounded records read.
+    sessionValue.user_prompt = !rejectedOpening && session.user_prompt ? liveOpening(key) : null;
     if (typeof sessionValue.custom_title === 'string') sessionValue.custom_title = sessionValue.custom_title.slice(0, 120);
     add('provenance', key, { session: sessionValue, attributions, products, launches, activity });
   }
@@ -422,7 +458,8 @@ export function applySharedProjection(database, shared, { ledger = null, records
   const copyEntries = new Map();
   const excludedOpenings = new Set();
   const merged = { ...records, sessions: [...(records.sessions ?? [])], sharedAttributions: new Map(), sharedProducts: [], agentLaunches: [...(records.agentLaunches ?? [])], agentToolActivity: [...(records.agentToolActivity ?? [])] };
-  const ordered = values(shared).sort((a, b) => {
+  // The reviewer reads its own asset and feedback rows. Keep them outside the ordinary work ledger.
+  const ordered = values(shared).filter(record => !isReviewStackKind(record.kind)).sort((a, b) => {
     const left = BigInt(a.revision ?? '0'), right = BigInt(b.revision ?? '0');
     return left < right ? -1 : left > right ? 1 : binaryOrder(String(a.writer), String(b.writer))
       || binaryOrder(a.kind, b.kind) || binaryOrder(a.key, b.key);
@@ -444,7 +481,7 @@ export function applySharedProjection(database, shared, { ledger = null, records
     selectedGroup: records.at(-1).key,
   })).sort((left, right) => binaryOrder(left.key, right.key));
   const diagnostics = { ...(shared?.diagnostics ?? { pending: 0, invalid: 0, unsupported: 0, conflicts: [] }),
-    conflicts: [...(shared?.diagnostics?.conflicts ?? []), ...membershipConflicts], membershipConflicts };
+    conflicts: [...(shared?.diagnostics?.conflicts ?? []).filter(item => !isReviewStackKind(item.kind)), ...membershipConflicts], membershipConflicts };
   for (const record of ordered) {
     const value = localWorkValue(database, record.value, deviceId);
     if (record.kind === 'group') {
@@ -474,9 +511,14 @@ export function applySharedProjection(database, shared, { ledger = null, records
     else if (record.kind === 'provenance' && !record.deleted && value?.session) {
       const key = conversationKey(value.session);
       if (key !== record.key) continue;
+      // The transport supplies portable facts, never the receiver's session number.
+      const facts = pick(value.session, sessionFields);
       let session = merged.sessions.find(row => conversationKey(row) === key);
-      if (session) session = record.writer === deviceId ? { ...value.session, ...session } : { ...session, ...value.session };
-      else session = { ...value.session, id: `shared:${key}`, sharedOnly: true };
+      if (session) session = record.writer === deviceId ? { ...facts, ...session } : { ...session, ...facts };
+      else session = { ...facts, id: `shared:${key}`, sharedOnly: true };
+      // The origin keeps its native history, but a shared work item's request
+      // attribution can rely only on the published opening, including its redaction.
+      session.sharedOpeningPrompt = facts.user_prompt ?? null;
       merged.sessions = merged.sessions.filter(row => conversationKey(row) !== key);
       merged.sessions.push(session);
       for (const attribution of value.attributions ?? []) {
@@ -492,7 +534,7 @@ export function applySharedProjection(database, shared, { ledger = null, records
   const referencedGroups = new Set(Object.values(next.groups.conversations));
   for (const groupId of Object.keys(next.groups.groups)) if (!referencedGroups.has(groupId)) delete next.groups.groups[groupId];
   for (const session of merged.sessions) if ((merged.prompts ?? []).some(prompt => prompt.session_db_id === session.id && next.agentWrittenPromptIds.has(prompt.id) && (prompt.prompt_number === 1 || prompt.prompt_text === session.user_prompt))) excludedOpenings.add(conversationKey(session));
-  merged.sessions = merged.sessions.map(session => excludedOpenings.has(conversationKey(session)) ? { ...session, user_prompt: null } : session);
+  merged.sessions = merged.sessions.map(session => excludedOpenings.has(conversationKey(session)) ? { ...session, user_prompt: null, sharedOpeningPrompt: null } : session);
   merged.prompts = (merged.prompts ?? []).filter(prompt => !next.agentWrittenPromptIds.has(prompt.id));
   return { ledger: next, records: merged, copyEntries, diagnostics };
 }

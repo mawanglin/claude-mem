@@ -1,20 +1,19 @@
-import { beforeEach, mock } from 'bun:test';
+import { afterAll, beforeEach, mock } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdtempSync, rmSync } from 'fs';
+import { appendFileSync, mkdtempSync, rmSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { releaseOnnxRuntimeForExit } from './helpers/onnxruntime-exit-guard.js';
 
 /**
  * Data-dir tripwire (Phase 6, worker-restart plan): no test may ever touch the
  * real ~/.claude-mem. src/shared/paths.ts freezes DATA_DIR at first evaluation
  * (env CLAUDE_MEM_DATA_DIR wins), and module-level consts like ProcessManager's
  * PID_FILE inherit that frozen value — so the env var must point at a safe
- * directory BEFORE any module loads. This preload runs first (bunfig.toml
- * [test].preload), so when the env var is unset we pin it to a fresh per-run
- * temp dir. Tests that want tighter isolation still override it per-file /
- * per-test; this only fills the default so nothing can fall through to the
- * real data dir. Cleanup waits for process exit so frozen module constants
- * stay valid while later test files run.
+ * directory BEFORE any application module loads. The runner preload clears
+ * the inherited setting before importing this module. Fixture subprocesses
+ * can also preload this module directly with their own data directory.
+ * Only the process that creates a temporary directory removes it on exit.
  */
 if (!process.env.CLAUDE_MEM_DATA_DIR) {
   const dataDir = mkdtempSync(join(tmpdir(), 'claude-mem-test-run-'));
@@ -53,6 +52,22 @@ try {
   beforeEach(() => {
     const dataDir = process.env.CLAUDE_MEM_DATA_DIR;
     if (dataDir) rmSync(join(dataDir, 'cmem-cap-probe.json'), { force: true });
+  });
+} catch {
+  // not under `bun test`
+}
+
+// A run that loaded the embedding model ended, on macOS, in "panic: A C++
+// exception occurred" (Abort trap: 6, exit 134) after every test had passed,
+// so the run failed. See tests/helpers/onnxruntime-exit-guard.ts. A preload's
+// afterAll runs once, after the last test file. When
+// CLAUDE_MEM_ORT_EXIT_GUARD_REPORT names a file, the result is added to it,
+// so tests/infrastructure/onnxruntime-exit-guard.test.ts can check this hook.
+try {
+  afterAll(() => {
+    const result = releaseOnnxRuntimeForExit();
+    const report = process.env.CLAUDE_MEM_ORT_EXIT_GUARD_REPORT;
+    if (report) appendFileSync(report, `guard ${result}\n`);
   });
 } catch {
   // not under `bun test`

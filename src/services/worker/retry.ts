@@ -197,6 +197,81 @@ export function resolveFieldOptimizeTimeoutMs(
   return parseTimeoutMs(raw, 'CLAUDE_MEM_FIELD_OPTIMIZE_TIMEOUT_MS', FIELD_OPTIMIZE_TIMEOUT_MS);
 }
 
+/**
+ * Whether an oversized tool field may be condensed by a model call
+ * (field-optimizer.ts) before its observation is sent. Only an explicit
+ * "false" turns it off; the field then goes straight to the prompt builder's
+ * head/tail elision, with no request made (#6503). Same env-first, then
+ * settings.json rules as resolveFieldOptimizeTimeoutMs, and passed lazily so
+ * the file is read only when a field is actually oversized.
+ */
+export function resolveFieldCondenseEnabled(
+  env: NodeJS.ProcessEnv = process.env,
+  settingsPath: string = USER_SETTINGS_PATH,
+): boolean {
+  const raw = env.CLAUDE_MEM_FIELD_CONDENSE_ENABLED
+    ?? SettingsDefaultsManager.loadFromFile(settingsPath, false).CLAUDE_MEM_FIELD_CONDENSE_ENABLED;
+  return String(raw ?? '').trim().toLowerCase() !== 'false';
+}
+
+const lastWarnedOptionalIntByKey = new Map<string, string>();
+
+/**
+ * Parse an optional positive whole-integer setting (env or settings.json).
+ * Unset or empty string returns undefined (no cap, no warning). Any other
+ * non-positive or non-integer value warns once per value and returns undefined.
+ */
+function parseOptionalPositiveInt(raw: unknown, settingName: string): number | undefined {
+  if (raw === undefined) return undefined;
+  if (typeof raw !== 'string' && typeof raw !== 'number') {
+    const shown = JSON.stringify(raw);
+    if (lastWarnedOptionalIntByKey.get(settingName) !== shown) {
+      lastWarnedOptionalIntByKey.set(settingName, shown);
+      logger.warn('SDK', `Ignoring ${settingName} ${shown}: use a positive whole number; leaving uncapped`);
+    }
+    return undefined;
+  }
+  const trimmed = String(raw).trim();
+  if (trimmed === '') return undefined;
+  const parsed = /^\d+$/.test(trimmed) ? Number(trimmed) : NaN;
+  if (Number.isSafeInteger(parsed) && parsed > 0) return parsed;
+  const shown = JSON.stringify(trimmed);
+  if (lastWarnedOptionalIntByKey.get(settingName) !== shown) {
+    lastWarnedOptionalIntByKey.set(settingName, shown);
+    logger.warn('SDK', `Ignoring ${settingName} ${shown}: use a positive whole number; leaving uncapped`);
+  }
+  return undefined;
+}
+
+/**
+ * Optional streaming thinking-token cap (cumulative `estimated_tokens`) for
+ * Claude oversized-field condense calls (#6503). Unset by default until backed
+ * by measurements. Env overrides settings.json.
+ */
+export function resolveFieldCondenseMaxThinkingTokens(
+  env: NodeJS.ProcessEnv = process.env,
+  settingsPath: string = USER_SETTINGS_PATH,
+): number | undefined {
+  const raw: unknown = env.CLAUDE_MEM_FIELD_CONDENSE_MAX_THINKING_TOKENS
+    ?? SettingsDefaultsManager.loadFromFile(settingsPath, false).CLAUDE_MEM_FIELD_CONDENSE_MAX_THINKING_TOKENS;
+  return parseOptionalPositiveInt(raw, 'CLAUDE_MEM_FIELD_CONDENSE_MAX_THINKING_TOKENS');
+}
+
+/**
+ * Optional streaming reply-character cap (cumulative `text_delta` chars) for
+ * Claude oversized-field condense calls (#6503). Kept separate from the
+ * thinking budget and unset by default until backed by measurements. Env
+ * overrides settings.json.
+ */
+export function resolveFieldCondenseMaxReplyChars(
+  env: NodeJS.ProcessEnv = process.env,
+  settingsPath: string = USER_SETTINGS_PATH,
+): number | undefined {
+  const raw: unknown = env.CLAUDE_MEM_FIELD_CONDENSE_MAX_REPLY_CHARS
+    ?? SettingsDefaultsManager.loadFromFile(settingsPath, false).CLAUDE_MEM_FIELD_CONDENSE_MAX_REPLY_CHARS;
+  return parseOptionalPositiveInt(raw, 'CLAUDE_MEM_FIELD_CONDENSE_MAX_REPLY_CHARS');
+}
+
 const DEFAULT_OPTIONS: Required<Pick<RetryOptions, 'maxRetries' | 'baseDelayMs' | 'maxDelayMs'>> = {
   maxRetries: 2,
   baseDelayMs: 1_000,

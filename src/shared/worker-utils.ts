@@ -6,6 +6,7 @@ import { logger } from "../utils/logger.js";
 import { HOOK_TIMEOUTS, defaultSessionInitRequestTimeoutMs, getTimeout, maxSessionInitRequestTimeoutMs } from "./hook-constants.js";
 import { readSseEvents } from "./sse-reader.js";
 import { SettingsDefaultsManager, type SettingsDefaults } from "./SettingsDefaultsManager.js";
+import { InvalidWorkerPortError, parseWorkerPortValue } from "./install-port.js";
 import { MARKETPLACE_ROOT, DATA_DIR, resolveDataDir } from "./paths.js";
 import { loadFromFileOnce } from "./hook-settings.js";
 import { isWorkerAutostartDisabled } from "./worker-autostart.js";
@@ -33,6 +34,11 @@ import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
 import { CLAUDE_CONFIG_DIR_HEADER, ownClaudeConfigDirHeaderValue } from "./session-claude-profile.js";
+import {
+  AUTO_UPDATE_STATE_FILENAME,
+  readAutoUpdateStateFile,
+  readInFlightAttempt,
+} from "../services/auto-update/auto-update-state-file.js";
 
 function readTimeoutEnv(
   envName: string,
@@ -392,12 +398,21 @@ function readSettingsBackedTimeout(
   return defaultValue;
 }
 
+/** The configured worker port. Throws InvalidWorkerPortError rather than using another port. */
 export function getWorkerPort(options: { readOnly?: boolean } = {}): number {
   if (!options.readOnly && cachedPort !== null) {
     return cachedPort;
   }
 
-  const port = parseInt(getWorkerSettings(options).CLAUDE_MEM_WORKER_PORT, 10);
+  const rawPort = getWorkerSettings(options).CLAUDE_MEM_WORKER_PORT;
+  const port = parseWorkerPortValue(rawPort);
+  if (port === null) {
+    // parseInt would turn "abc" into NaN and "37700abc" into 37700; a fallback
+    // port would move this client away from the worker everyone else reaches.
+    throw new InvalidWorkerPortError(
+      `CLAUDE_MEM_WORKER_PORT must be a whole number from 1 to 65535 (got "${String(rawPort)}")`,
+    );
+  }
   if (!options.readOnly) cachedPort = port;
   return port;
 }
@@ -954,7 +969,7 @@ async function readWorkerReadyStream(budgetMs: number): Promise<ReadyStreamRead>
       absoluteCapMs: Math.max(1, budgetMs),
     });
   } catch (error: unknown) {
-    if (error instanceof InvalidWorkerUrlError) throw error;
+    if (error instanceof InvalidWorkerUrlError || error instanceof InvalidWorkerPortError) throw error;
     if (isIdleTimeoutError(error)) return { outcome: 'unresponsive', detail: 'no response headers within the idle window' };
     if (isAbsoluteCapTimeoutError(error)) return { outcome: 'still_booting', detail: 'budget spent before response headers' };
     logger.debug('SYSTEM', 'Worker /api/ready connection failed', {
@@ -1322,7 +1337,7 @@ async function isWorkerPortAlive(deadline: number = Number.POSITIVE_INFINITY): P
   try {
     healthy = await isWorkerHealthy(Math.min(HEALTH_CHECK_TIMEOUT_MS, remainingMs));
   } catch (error: unknown) {
-    if (error instanceof InvalidWorkerUrlError) throw error;
+    if (error instanceof InvalidWorkerUrlError || error instanceof InvalidWorkerPortError) throw error;
     logger.debug('SYSTEM', 'Worker health check threw', {
       error: error instanceof Error ? error.message : String(error),
     });
@@ -2277,6 +2292,36 @@ export function resetWorkerUnreachableState(): void {
 }
 
 /**
+ * True while a claimed auto-update supervisor may be restarting the worker on
+ * purpose (#6450): readInFlightAttempt judges the attempt 'running' and, when
+ * the attempt recorded how long it may run (supervisorDeadlineMs), it is still
+ * within that deadline. Without the field, readInFlightAttempt's live-pid
+ * ceiling still bounds it. During that window unreachable hooks should not
+ * trip the outage latch. Any read failure fails open to false so real outages
+ * still escalate.
+ */
+function isAutoUpdateInFlight(): boolean {
+  try {
+    const { state } = readAutoUpdateStateFile(path.join(DATA_DIR, AUTO_UPDATE_STATE_FILENAME));
+    const attempt = state.inFlightAttempt;
+    if (attempt === null) return false;
+    // Unclaimed (no supervisorPid): the supervisor records its pid before it
+    // runs anything (auto-update-apply.ts claimInFlightAttempt) and only its
+    // installer stops the worker, so an unclaimed attempt never stopped it.
+    if (attempt.supervisorPid === null) return false;
+    const now = Date.now();
+    if (readInFlightAttempt(attempt, now, isProcessAlive) !== 'running') return false;
+    return attempt.supervisorDeadlineMs === undefined
+      || Math.abs(now - attempt.startedAt) <= attempt.supervisorDeadlineMs;
+  } catch (error: unknown) {
+    logger.debug('SYSTEM', 'Could not read auto-update state; treating worker outage normally', {
+      error: error instanceof Error ? error.message : String(error),
+    });
+    return false;
+  }
+}
+
+/**
  * Count one worker-unreachable hook. Never blocks and never exits: a memory
  * outage must not stop the user's prompt, Read or Stop (plan-17 step 2).
  *
@@ -2294,6 +2339,15 @@ export async function recordWorkerUnreachable(): Promise<number> {
       return readHookFailureState().consecutiveFailures;
     }
     workerUnreachableRecordedThisProcess = true;
+  }
+
+  // An in-flight auto-update restarts the worker on purpose (#6450): skip
+  // counting and escalating while its supervisor is still running, so open
+  // sessions are not told to run `npx claude-mem restart` during a planned
+  // restart. Once the attempt finishes, its supervisor is gone, or it passes
+  // its recorded deadline, unreachable hooks count and escalate normally.
+  if (isAutoUpdateInFlight()) {
+    return readHookFailureState().consecutiveFailures;
   }
 
   const lockToken = await acquireHookFailureLock();

@@ -1,3 +1,4 @@
+import { safeReviewBucketPath } from '../../../work-view/automatic-deliverable-reviews.js';
 import type express from 'express';
 import type { Request, Response, NextFunction } from 'express';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
@@ -8,6 +9,8 @@ import { z } from 'zod';
 import { Database } from 'bun:sqlite';
 import { CLAUDE_CONFIG_DIR, DATA_DIR, DB_PATH, getPackageRoot, USER_SETTINGS_PATH } from '../../../../shared/paths.js';
 import { currentContextGeneration, onContextInvalidation } from '../../../../shared/context-invalidation.js';
+import { isSharedWorkList } from '../../../work-view/shared-records.mjs';
+import { isConversationKey } from '../../../work-view/request-projection.mjs';
 import { SettingsDefaultsManager } from '../../../../shared/SettingsDefaultsManager.js';
 import { logger } from '../../../../utils/logger.js';
 import { hasForwardedClientHeaders, hasLoopbackHostHeader, isLocalhost } from '../../../../server/middleware/request-auth-helpers.js';
@@ -17,12 +20,11 @@ import { boundedDurationMs, type WorkViewReadPurpose } from '../../../work-view/
 import type { ViewerSyncStatus } from '../../../../shared/viewer-sync-status.js';
 import { workViewOverview, workViewRequestDetail } from '../../../work-view/overview.js';
 import { FILE_CONTENT_TYPES } from '../../../work-view/work-product.mjs';
-import { isInsideDeliverablesDir } from '../../../../shared/deliverables.js';
 import { contentFingerprint, priorContentFingerprint, LocalReviewStore } from '../../../work-view/review-store.js';
-import { MY_RULES_LIST, renderRulesFile, ruleRowFields, type SavedRule } from '../../../work-view/my-rules.mjs';
+import { MY_RULES_LIST, renderRulesFile, restoredSuggestionRowFields, ruleRowFields, type SavedRule } from '../../../work-view/my-rules.mjs';
 import { claudeCodeImportLine, hasImportLine, homeRelativePath, RULES_AND_TOOLS_FILENAME } from '../../../../shared/claude-code-rules-import.js';
 import { ensureRulesAndToolsFile } from '../../../context/RulesAndToolsFile.js';
-import { focusAreaRowFields, MY_FOCUS_LIST, navWordIn, OTHER_FOCUS_AREA_ID, ownerGoalsAreaRows, placementRowFields, PROPOSAL_KINDS, readFocus, routerFocusRows, seedFocusRows, seedUndoRows, type FocusArea, type RouterFocusBody } from '../../../work-view/my-focus.mjs';
+import { focusAreaRowFields, MY_FOCUS_LIST, navWordIn, OTHER_FOCUS_AREA_ID, ownerGoalsAreaRows, placementRowFields, PROPOSAL_KINDS, readFocus, routerFocusRows, seedFocusRows, seedUndoRows, SUB_FOCUS_MIN_REQUESTS, subFocusPlacementRowFields, subFocusRowFields, type FocusArea, type RouterFocusBody } from '../../../work-view/my-focus.mjs';
 import { MAX_WORK_STATE_FIELDS_JSON_CHARS } from '../../../work-view/work-state-limits.mjs';
 import { AGENT_LIFECYCLE_LIST, agentStopFields } from '../../../work-view/agent-lifecycle.mjs';
 import { getProjectContext } from '../../../../utils/project-name.js';
@@ -30,7 +32,7 @@ import { chatCompletionsHumanCopyProvider, HumanCopyWorker } from '../../../work
 import { resolveOpenRouterConfig } from '../../OpenRouterProvider.js';
 import { resolveOpenAICompatConfig } from '../../OpenAICompatProvider.js';
 import { resolveOpenAICompatReasoning } from '../../reasoning-budget.js';
-import { AutoRefreshWorker, refreshIntervalMs } from '../../../work-view/auto-refresh-worker.mjs';
+import { AutoRefreshWorker, OWNER_REFRESH_REASON, refreshIntervalMs } from '../../../work-view/auto-refresh-worker.mjs';
 import { buildRefreshTask } from '../../../work-view/refresh-task.js';
 import { HostedIntent } from '../../../work-view/hosted-intent.js';
 import { FocusShareError, FocusShares } from '../../../work-view/focus-share.js';
@@ -43,63 +45,33 @@ import { runAgentTask } from '../../../agent-runner/run.js';
 import { ledgerSignature, readLedger } from '../../../work-view/request-groups.mjs';
 import { configuredJudge, decideSuggestion, jevClientFromSettings } from '../../../work-view/request-judge.mjs';
 import { labelOpenWorkState } from '../../../work-view/work-state-labels.mjs';
-import { normalizeRequestStatus } from '../../../../ui/my-work/src/live/status-normalization.js';
+import { isReportedReadyForCheck } from '../../../work-view/review-readiness.js';
+export { isReportedReadyForCheck } from '../../../work-view/review-readiness.js';
 import { configuredFocusJudge } from '../../../work-view/focus-judge.mjs';
 import { BaseRouteHandler } from '../BaseRouteHandler.js';
 import { captureEvent } from '../../../telemetry/telemetry.js';
+import { ownMemorySynced } from '../../../sync/own-memory-synced.js';
 import { isForeignLoopbackBrowserWrite } from './SettingsRoutes.js';
 import { validateBody } from '../middleware/validateBody.js';
 import type { SetupScan, SetupScanState } from '../../../prompt-import/setup-scan.js';
 import { readHistoryCounts, type HistoryImport } from '../../../setup/history-import.js';
 import { createSetupTelemetry } from '../../../setup/telemetry.js';
 import { createSetupInstallerResumer } from '../../../setup/resume-installer.js';
-import { hasActiveSetupSession, hasProConfiguration, readSetupState, setupStatePath, writeSetupState, type SetupStateFile, type SetupStateView } from '../../../../shared/setup-state.js';
-import { toSetupUsage } from '../../../../shared/setup-usage.js';
-import { historyImportRunning, SETUP_BRANCHES, SETUP_CLOUD_SYNC_OFFERS, SETUP_INSTALLER_STAGES, SETUP_MEMORY_BILLINGS, setupCloudSyncOffer } from '../../../../shared/setup-funnel.js';
+import { hasActiveSetupSession, hasHostedObserver, hasProConfiguration, readSetupState, setupStatePath, writeSetupState, type SetupCheckout, type SetupCheckoutServed, type SetupStateFile, type SetupStateView } from '../../../../shared/setup-state.js';
+import { historyImportRunning, SETUP_BRANCHES, SETUP_CLOUD_SYNC_OFFERS, SETUP_DEVICE_CODE_PATTERN, SETUP_INSTALLER_STAGES, SETUP_MEMORY_BILLINGS, setupCloudSyncOffer } from '../../../../shared/setup-funnel.js';
 import { hasPendingInstallSetup, SETUP_DSH_PROFILE_MAX_CHARACTERS, SETUP_INSTALL_NOTE_MAX_CHARACTERS, SETUP_INSTALL_STATUSES } from '../../../../shared/setup-install.js';
 import {
   CONTINUABLE_PLATFORMS, CONVERSATION_SESSION_UUID_PATTERN, OPEN_IN_APP_CLICK_ID_PATTERN, type ConversationContinuation, type ConversationContinuationNotice,
   type ConversationOpenedInApp,
 } from '../../../../shared/conversation-continuation.js';
 import type { ConversationContinuationRunner } from '../../../work-view/conversation-continuation-runner.js';
-
-// A request is ready for a human check once its explicit lifecycle reports it complete, shipped, or waiting for review.
-// Statuses are compared lowercased with `_` and spaces read as `-`, matching the viewer's status normalization.
-const READY_FOR_CHECK_LIFECYCLE_STATUSES = [
-  'done', 'completed', 'complete', 'shipped', 'delivered',
-  'needs-review', 'review', 'in-review', 'awaiting-review', 'ready-for-review',
-];
-type RecordedLifecycle = { explicit?: boolean; complete?: boolean | null; status?: string | null; atEpoch?: number | null } | null | undefined;
-type ReadyCheckItem = { kind: string; status: string; judgedStatus?: string | null; lastUpdateEpoch?: number };
-
-/** Mirrors the viewer's reviewIsNewerThanLifecycle (src/ui/my-work/src/live/to-work-model.ts). */
-function reviewIsNewerThanLifecycle(review: { checkedAt?: string | null }, lifecycle: RecordedLifecycle): boolean {
-  if (!lifecycle?.explicit || !lifecycle.atEpoch) return true;
-  const reviewedAt = Date.parse(review.checkedAt ?? '');
-  return Number.isFinite(reviewedAt) && reviewedAt >= lifecycle.atEpoch;
-}
+import { WORK_VIEW_USAGE_VIEWS } from '../../../../shared/work-view-pages.js';
+import { WORK_VIEW_FOCUS_ACTIONS } from '../../../../shared/work-view-focus-actions.js';
 
 /** True while a process with this pid exists (signal 0 checks without signalling). */
 function processIsAlive(pid: number): boolean {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try { process.kill(pid, 0); return true; } catch { return false; }
-}
-
-/** Ready for a person's check: the explicit lifecycle says so, or a memory review newer than it reached 100%.
- * The viewer offers "Mark checked" on exactly these requests. */
-export function isReportedReadyForCheck(request: { lifecycle?: RecordedLifecycle; progress?: { percent?: number; checkedAt?: string | null } | null; items?: ReadyCheckItem[] }, now = Date.now()): boolean {
-  const { lifecycle, progress } = request;
-  if (progress?.percent === 100 && reviewIsNewerThanLifecycle(progress, lifecycle)) return true;
-  // Item statuses, Jev's judged ones included, read with the viewer's own rule: an item an agent marked needs-review,
-  // or one a confident label judged finished, makes the viewer offer "Mark checked", so the check is accepted.
-  if (request.items?.length) {
-    const itemStatus = normalizeRequestStatus({ items: request.items, checked: false,
-      lifecycle: lifecycle?.explicit ? { status: lifecycle.status ?? null, explicit: true, complete: lifecycle.complete } : null }, now);
-    if (itemStatus === 'needs-review' || itemStatus === 'done') return true;
-  }
-  if (!lifecycle?.explicit) return false;
-  const status = String(lifecycle.status ?? '').trim().toLowerCase().replace(/[_ ]/g, '-');
-  return lifecycle.complete === true || READY_FOR_CHECK_LIFECYCLE_STATUSES.includes(status);
 }
 
 /** Recorded files plus the text kinds an agent attaches as a deliverable, served so a browser shows them rather than downloads them. */
@@ -139,14 +111,18 @@ export function requireWorkViewOrigin(req: Request, res: Response, next: NextFun
 }
 
 // Reads that return share links or comments: the viewer's own page only. Worker CORS lets other local pages read
-// responses, and a cross-origin fetch carries its Origin.
-function requireWorkViewReadOrigin(req: Request, res: Response, next: NextFunction): void {
-  if (req.get('sec-fetch-site') === 'cross-site' || isForeignLoopbackBrowserWrite(req)) {
-    res.status(403).json({ error: 'Sharing is available only from the local work viewer.' });
-    return;
-  }
-  next();
+// responses, and a cross-origin fetch carries its Origin. `refusal` words the 403 for what the route serves.
+function workViewReadOrigin(refusal: string) {
+  return (req: Request, res: Response, next: NextFunction): void => {
+    if (req.get('sec-fetch-site') === 'cross-site' || isForeignLoopbackBrowserWrite(req)) {
+      res.status(403).json({ error: refusal });
+      return;
+    }
+    next();
+  };
 }
+export const requireWorkViewReadOrigin = workViewReadOrigin('Sharing is available only from the local work viewer.');
+const requireSetupPageReadOrigin = workViewReadOrigin('The device code is available only from the local setup page.');
 
 const ruleBody = z.object({
   action: z.enum(['approve', 'edit', 'turn-off', 'turn-on', 'dismiss', 'add', 'replace', 'restore-suggestion']),
@@ -163,9 +139,14 @@ const ruleBody = z.object({
 // 80 and 300 characters leave room for the evidence inside one 2000-character work-state row.
 // A request id is a JSON key, bounded like reviewBody's.
 const focusAreaIdField = z.string().min(1).max(80);
+// A sub focus id is a generated token like an area id, so it takes the area id's bound.
+const subFocusIdField = focusAreaIdField;
 const focusBody = z.object({
-  action: z.enum(['keep', 'rename', 'edit-goal', 'merge', 'dismiss', 'done', 'reorder', 'move-request', 'restore-suggestion']),
+  action: z.enum(WORK_VIEW_FOCUS_ACTIONS),
   focusAreaId: focusAreaIdField.optional(),
+  /** rename-sub-focus and merge-sub-focus: the sub focus changed. move-to-sub-focus: the one to move into; null for none. */
+  subFocusId: subFocusIdField.nullable().optional(),
+  intoSubFocusId: subFocusIdField.optional(),
   name: z.string().trim().min(1).max(80).optional(),
   goal: z.string().trim().min(1).max(300).optional(),
   intoFocusAreaId: focusAreaIdField.optional(),
@@ -208,6 +189,16 @@ const routerFocusBody = z.object({
     requests: z.array(z.object({ anchorConversationKey: anchorField, basis: basisField }).strict()).min(1),
   }).strict()),
   otherPassHash: basisField.nullable().optional(),
+  // One sub focus answer for one kept area (request-groups.mjs validateSubFocusAnswer). A name is bounded like an area's;
+  // a new sub focus holds SUB_FOCUS_MIN_REQUESTS or more, since a group of one is not a group. The pass hash is 16 hex, and so
+  // is a failed pass's (the refresh's record of an area whose pass failed on that set of requests).
+  subFocus: z.object({
+    focusAreaId: focusAreaIdField,
+    newSubFocuses: z.array(z.object({ name: z.string().trim().min(1).max(80), anchorConversationKeys: z.array(anchorField).min(SUB_FOCUS_MIN_REQUESTS) }).strict()),
+    placements: z.array(z.object({ anchorConversationKey: anchorField, subFocusId: subFocusIdField.nullable() }).strict()),
+    passHash: basisField.nullable(),
+    failedPassHash: basisField.nullable().optional(),
+  }).strict().nullable().optional(),
 }).strict();
 
 // The one-time seed (scripts/seed-focus-areas.mjs): suggested `source: seed` areas and router placements, or the undo of
@@ -276,10 +267,13 @@ const suggestionBody = z.object({
 
 // The viewer's page ids (src/ui/my-work/src/live/usage.ts `UsageView`: setup plus App.tsx `View`): a closed list, so a
 // usage report can carry nothing else. A focus area is My Work filtered to that area, so it counts as `work`, never by name.
-const WORK_VIEW_PAGES = ['setup', 'work', 'rules', 'suggested', 'past-focus'] as const;
+// `view_hosted_plans` is the "See plans and pricing" click on Work View's hosted offer, with the Cloud Sync plan setup
+// kept, if any (the same closed values the setup funnel's action carries). It comes after setup, when the installer's
+// setup session (and so the setup event route) is gone, so it is counted here.
 const usageBody = z.discriminatedUnion('event', [
-  z.object({ event: z.literal('opened'), view: z.enum(WORK_VIEW_PAGES) }).strict(),
-  z.object({ event: z.literal('switched'), view: z.enum(WORK_VIEW_PAGES), previousView: z.enum(WORK_VIEW_PAGES) }).strict(),
+  z.object({ event: z.literal('opened'), view: z.enum(WORK_VIEW_USAGE_VIEWS) }).strict(),
+  z.object({ event: z.literal('switched'), view: z.enum(WORK_VIEW_USAGE_VIEWS), previousView: z.enum(WORK_VIEW_USAGE_VIEWS) }).strict(),
+  z.object({ event: z.literal('view_hosted_plans'), cloudSyncOffer: z.enum(SETUP_CLOUD_SYNC_OFFERS).optional() }).strict(),
 ]);
 
 /** The line that makes Claude Code load the approved rules with the owner's user-level instructions.
@@ -390,14 +384,28 @@ function redactSetupInstall(install: SetupStateFile['install']): SetupStateFile[
   return { ...install, selection: email ? { ...selection, emailProvided: true } : selection };
 }
 
+/**
+ * The device code is no page's to read either: typed into someone else's signed-in browser, it would connect this
+ * device to their account. The served state says only that one waits; the setup page reads it from the origin-guarded
+ * GET /api/setup/checkout/device-code.
+ */
+function redactSetupCheckout(checkout: SetupCheckout | null): SetupCheckoutServed | null {
+  if (!checkout) return null;
+  const { deviceCode, ...served } = checkout;
+  return deviceCode && checkout.state === 'waiting' ? { ...served, deviceCodeWaiting: true } : served;
+}
+
 // Cloud Sync can use the existing provider. An explicit offer never changes a local or legacy hosted choice.
 const setupChoiceBody = z.object({
   branch: z.enum(SETUP_BRANCHES),
   memoryBilling: z.enum(SETUP_MEMORY_BILLINGS),
   cloudSyncOffer: z.enum(SETUP_CLOUD_SYNC_OFFERS).optional(),
+  shareWorkView: z.literal(true).optional(),
   openCheckout: z.literal(true).optional(),
 }).strict().refine(choice => !choice.cloudSyncOffer || (choice.branch === 'go' && choice.memoryBilling === 'existing'), {
   message: 'A Cloud Sync offer requires On The Go with your existing memory provider.',
+}).refine(choice => !choice.shareWorkView || !!choice.cloudSyncOffer, {
+  message: 'Work View sharing requires an explicit standalone Cloud Sync offer.',
 }).refine(choice => !choice.openCheckout || !!choice.cloudSyncOffer, {
   message: 'Select a Cloud Sync offer to open its checkout.',
 });
@@ -406,7 +414,15 @@ const setupInstallerBody = z.object({
   error: z.string().max(2000).nullable().optional(),
   /** The installer mirrors the pairing checkout it is running (funnel Phase 8). */
   checkout: z.enum(['waiting', 'paid', 'failed']).optional(),
-}).strict();
+  /** The pairing's code, sent with `waiting` so the setup page can show it; paid and failed clear it. */
+  deviceCode: z.object({
+    userCode: z.string().regex(SETUP_DEVICE_CODE_PATTERN),
+    // The installer sends Date#toISOString(); nothing else is a time this field takes.
+    expiresAt: z.string().max(40).refine(value => !Number.isNaN(Date.parse(value)) && new Date(value).toISOString() === value).nullable(),
+  }).strict().optional(),
+}).strict().refine(body => !body.deviceCode || body.checkout === 'waiting', {
+  message: 'A device code is reported only while checkout waits.',
+});
 const setupCheckoutBody = z.object({}).strict();
 const setupResumeBody = z.object({ retry: z.boolean().optional() }).strict();
 const setupCompleteBody = z.object({
@@ -495,7 +511,7 @@ export function defaultAutoRefresh(ledgerDir: string, settingsPath = USER_SETTIN
     database.exec('PRAGMA busy_timeout = 1500');
     return database;
   };
-  // Setup's only extraction is hosted. Once setup is complete, ongoing refresh keeps its existing local path.
+  // Scheduled and manual refresh wait while the setup scan uses the worker.
   const setupRunning = () => {
     const state = readSetupState(setupPath);
     return setupActive() || hasPendingInstallSetup(state) || (state.status !== 'complete' && hasActiveSetupSession(setupPath));
@@ -509,9 +525,10 @@ export function defaultAutoRefresh(ledgerDir: string, settingsPath = USER_SETTIN
       && SettingsDefaultsManager.loadFromFile(settingsPath, true, { readOnly: true }).CLAUDE_MEM_WORK_VIEW_AUTO_REFRESH !== 'false',
     runJob: async ({ needs, reason }) => {
       // The judges are read from settings per run, so a provider change applies to the next refresh.
+      const setup = reason === 'setup-scan';
       const task = buildRefreshTask({ needs, reason, dataDir: DATA_DIR, ledgerDir, pluginRoot: getPackageRoot(), openDatabase, localDeviceId, saveFocus,
-        judge: configuredJudge(settingsPath), focusJudge: configuredFocusJudge(settingsPath) });
-      return { ...(await runAgentTask(task)), steps: task.steps };
+        judge: setup ? null : configuredJudge(settingsPath), focusJudge: setup ? null : configuredFocusJudge(settingsPath) });
+      return { ...(await runAgentTask(task)), steps: task.steps, groupsLeftWithoutReview: task.groupsLeftWithoutReview };
     },
     // Jev labels open work-state items on every check; read from settings each time, like the judges.
     labelWorkState: async () => {
@@ -562,6 +579,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
   private poll: ReturnType<typeof setInterval> | null = null;
   private heartbeat: ReturnType<typeof setInterval> | null = null;
   private signature = '';
+  private reviewStackWorkRevision?: WorkViewSnapshot['revision'];
   private closed = false;
   private pollIntervalMs: number;
   private getLocalDeviceId: () => string;
@@ -664,6 +682,12 @@ export class WorkViewRoutes extends BaseRouteHandler {
       ? new FocusSharePublisher({ shares: this.focusShares, snapshot: () => this.snapshot(0, 'shared-focus'), everyMs: options.focusSharePublishEveryMs })
       : null;
     this.focusSharePublisher?.start();
+    if (this.autoRefresh) this.setupScan?.setLocalExtractor(async () => {
+      const result = await this.autoRefresh!.runNow({ reason: 'setup-scan' });
+      if (result === 'ok' || result === 'idle') return true;
+      if (result === 'waiting-for-agent' || result === 'failed') return false;
+      throw new Error('Another refresh is running. Try again when it finishes.');
+    });
     if (this.hostedIntent) this.setupScan?.setExtractor((prompts, improveProduct) => this.hostedIntent!.run(prompts, improveProduct));
     this.unsubscribeHistoryImport = this.historyImport?.subscribe(state => this.broadcast('setup-import', state)) ?? null;
     // Hosted extraction is awaited inside the scan, so failures stay in the scan screen's error slot.
@@ -680,6 +704,11 @@ export class WorkViewRoutes extends BaseRouteHandler {
         if (!this.ownerEditActive) this.publish();
       }
       if (!reason.startsWith('SyncApply.')) return;
+      // A remote commit can complete an earlier page of reserved rows. Announce it after SQLite commits.
+      if (!changes || changes.kinds.includes('mutation') ||
+        (changes.kinds.includes('work_state') && (!changes.workStateLists || changes.workStateLists.some(isSharedWorkList)))) {
+        this.publishReviewStackChanged();
+      }
       // Older senders have no details, so keep their conservative rebuild. Known
       // observation/prompt pages cannot change MY-RULES.md.
       if (!changes || changes.kinds.includes('mutation')
@@ -818,7 +847,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
     }));
     app.get('/api/work-view/overview', workViewLoopbackOnly, this.wrapHandler(async (_req, res) => {
       res.setHeader('Cache-Control', 'no-store');
-      res.json(workViewOverview(await this.bootstrapSnapshot()));
+      res.json(workViewOverview(await this.readWorkSnapshot()));
     }));
     app.get('/api/work-view/requests/:id', workViewLoopbackOnly, this.wrapHandler(async (req, res) => {
       res.setHeader('Cache-Control', 'no-store');
@@ -872,6 +901,8 @@ export class WorkViewRoutes extends BaseRouteHandler {
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', 'sandbox allow-scripts');
+      // A token-bearing navigation downloads the original. Its scripts must never see the viewer credential.
+      if (req.query.token) res.attachment(basename(path));
       res.type(FILE_CONTENT_TYPES[extname(path).toLowerCase()] ?? 'application/octet-stream');
       res.sendFile(path, { dotfiles: 'allow' });
     }));
@@ -886,13 +917,14 @@ export class WorkViewRoutes extends BaseRouteHandler {
       const id = this.parseIntParam(req, res, 'id');
       if (id === null) return;
       const deliverable = this.source.deliverable(id);
-      if (!deliverable || basename(deliverable.path) !== this.toStringParam(req.params.filename) || !isInsideDeliverablesDir(deliverable.path)) {
+      if (!deliverable || basename(deliverable.path) !== this.toStringParam(req.params.filename) || !safeReviewBucketPath(deliverable.path)) {
         this.notFound(res, 'Deliverable not found.');
         return;
       }
       res.setHeader('Cache-Control', 'no-store');
       res.setHeader('X-Content-Type-Options', 'nosniff');
       res.setHeader('Content-Security-Policy', 'sandbox allow-scripts');
+      if (req.query.token) res.attachment(basename(deliverable.path));
       res.type(DELIVERABLE_CONTENT_TYPES[extname(deliverable.path).toLowerCase()] ?? 'application/octet-stream');
       res.sendFile(deliverable.path, { dotfiles: 'allow' });
     }));
@@ -939,6 +971,12 @@ export class WorkViewRoutes extends BaseRouteHandler {
       res.setHeader('Cache-Control', 'no-store');
       res.status(202).json(this.setupScan.start(req.body.improveProduct));
     }));
+    // The page's Continue at 98%: ends the wait for the owner's own AI at once; the refresh keeps running.
+    app.post('/api/setup/scan/continue', workViewLoopbackOnly, requireWorkViewOrigin, this.wrapHandler(async (_req, res) => {
+      if (!this.setupScan) { res.status(503).json({ error: 'The prompt scan is unavailable on this worker.' }); return; }
+      res.setHeader('Cache-Control', 'no-store');
+      res.json(await this.setupScan.continueNow());
+    }));
     app.post('/api/setup/scan/consent', workViewLoopbackOnly, requireWorkViewOrigin, validateBody(setupScanConsentBody), this.wrapHandler(async (req, res) => {
       if (!this.setupScan) { res.status(503).json({ error: 'The prompt scan is unavailable on this worker.' }); return; }
       res.setHeader('Cache-Control', 'no-store');
@@ -971,6 +1009,13 @@ export class WorkViewRoutes extends BaseRouteHandler {
     }));
     app.post('/api/setup/installer', workViewLoopbackOnly, requireWorkViewOrigin, validateBody(setupInstallerBody), this.wrapHandler(this.saveInstallerStage));
     app.post('/api/setup/checkout', workViewLoopbackOnly, requireWorkViewOrigin, validateBody(setupCheckoutBody), this.wrapHandler(this.requestCheckout));
+    // The code shown beside "Waiting for this device to connect…": the setup page's own origin only (redactSetupCheckout).
+    app.get('/api/setup/checkout/device-code', workViewLoopbackOnly, requireSetupPageReadOrigin, this.wrapHandler((_req, res) => {
+      const checkout = readSetupState(this.setupStatePath).checkout;
+      res.setHeader('Cache-Control', 'no-store');
+      if (checkout?.state !== 'waiting' || !checkout.deviceCode) { res.status(404).json({ error: 'No device code is waiting.' }); return; }
+      res.json(checkout.deviceCode);
+    }));
     app.post('/api/setup/import', workViewLoopbackOnly, requireWorkViewOrigin, validateBody(setupImportBody), this.wrapHandler(this.startHistoryImport));
     // Finish Setup's "Stop import": the same guards. It only ends a run; the person's own POST above starts one again.
     app.post('/api/setup/import/stop', workViewLoopbackOnly, requireWorkViewOrigin, validateBody(setupImportBody), this.wrapHandler(this.stopHistoryImport));
@@ -980,7 +1025,8 @@ export class WorkViewRoutes extends BaseRouteHandler {
   private setupStateView(state: SetupStateFile = readSetupState(this.setupStatePath)): SetupStateView {
     const settings = SettingsDefaultsManager.loadFromFile(this.settingsPath, true, { readOnly: true }) as unknown as Record<string, unknown>;
     const historyImport = this.historyImport?.state() ?? null;
-    return { ...state, install: redactSetupInstall(state.install), alreadyPro: hasProConfiguration(settings), history: this.historyCounts(), historyImport, backgroundWorkRunning: this.backgroundWorkRunning({ countScanWaitingForUploadAnswer: true, failOnUnreadableRefresh: false }) };
+    const { history, memorySynced } = this.localMemoryFacts();
+    return { ...state, install: redactSetupInstall(state.install), checkout: redactSetupCheckout(state.checkout), alreadyPro: hasProConfiguration(settings), hostedObserver: hasHostedObserver(settings), history, memorySynced, historyImport, backgroundWorkRunning: this.backgroundWorkRunning({ countScanWaitingForUploadAnswer: true, failOnUnreadableRefresh: false }) };
   }
 
   /**
@@ -1024,11 +1070,13 @@ export class WorkViewRoutes extends BaseRouteHandler {
     return this.humanCopy?.status().generating ?? 0;
   }
 
-  /** This machine's own observations, for the import offer. A missing database is a new install: nothing to import. */
-  private historyCounts(): { projects: number; sessions: number; observations: number } | null {
-    if (!existsSync(this.databasePath)) return { projects: 0, sessions: 0, observations: 0 };
+  /** This machine's own observations (Finish Setup's import offer) and whether the sync hub has ever acknowledged one of
+   * its memories (Work View's hosted offer, ownMemorySynced), from one read-only open of the database. A missing
+   * database is a new install: nothing to import, nothing synced. */
+  private localMemoryFacts(): { history: { projects: number; sessions: number; observations: number } | null; memorySynced: boolean } {
+    if (!existsSync(this.databasePath)) return { history: { projects: 0, sessions: 0, observations: 0 }, memorySynced: false };
     const database = new Database(this.databasePath, { readonly: true, create: false });
-    try { return readHistoryCounts(database); }
+    try { return { history: readHistoryCounts(database), memorySynced: ownMemorySynced(database) }; }
     finally { database.close(); }
   }
 
@@ -1123,7 +1171,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
 
   /** The choice can change until the installer acts on it; after that the installer holds the result. */
   private saveSetupChoice = (req: Request, res: Response): void => {
-    const { branch, memoryBilling, cloudSyncOffer, openCheckout } = req.body as z.infer<typeof setupChoiceBody>;
+    const { branch, memoryBilling, cloudSyncOffer, shareWorkView, openCheckout } = req.body as z.infer<typeof setupChoiceBody>;
     const offer = setupCloudSyncOffer({ branch, memoryBilling, cloudSyncOffer });
     const state = readSetupState(this.setupStatePath);
     if (state.status === 'complete') { res.status(409).json({ error: 'Setup is already complete.', state: this.setupStateView(state) }); return; }
@@ -1132,7 +1180,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
     // The first checkout request belongs to the plan saved in this same write. A repeat
     // or a second browser tab cannot replace that plan while the terminal sets up pairing.
     const sameChoice = state.choice?.branch === branch && state.choice.memoryBilling === memoryBilling
-      && setupCloudSyncOffer(state.choice) === offer;
+      && setupCloudSyncOffer(state.choice) === offer && state.choice.shareWorkView === shareWorkView;
     const locked = applied || (!!state.checkout && state.installer?.stage !== 'failed');
     if (locked && !sameChoice) {
       res.status(409).json({ error: 'The installer already applied the earlier choice.', state: this.setupStateView(state) });
@@ -1145,24 +1193,24 @@ export class WorkViewRoutes extends BaseRouteHandler {
       checkout = { state: 'requested', requests: 1, error: null, updatedAt: now };
     }
     if (locked && checkout === state.checkout) { res.setHeader('Cache-Control', 'no-store'); res.json(this.setupStateView(state)); return; }
-    const scanUsage = offer && !state.choice?.usage ? this.setupScan?.state().usage : null;
-    const usage = state.choice?.usage ?? (scanUsage ? toSetupUsage(scanUsage) : undefined);
     const choice = locked ? state.choice : {
       branch, memoryBilling, chosenAt: now,
-      ...(offer ? { cloudSyncOffer: offer, ...(usage ? { usage } : {}) } : {}),
+      ...(shareWorkView ? { shareWorkView } : {}),
+      ...(offer ? { cloudSyncOffer: offer } : {}),
     };
     this.saveSetupState({ ...state, choice, checkout }, res);
   };
 
   private saveInstallerStage = (req: Request, res: Response): void => {
-    const { stage, error, checkout } = req.body as z.infer<typeof setupInstallerBody>;
+    const { stage, error, checkout, deviceCode } = req.body as z.infer<typeof setupInstallerBody>;
     const state = readSetupState(this.setupStatePath);
     const now = new Date().toISOString();
     // A new installer run starts a fresh hand-off: a choice or checkout left by an earlier, interrupted run is not applied.
     const fresh = stage === 'waiting-for-choice';
     const choice = fresh ? null : state.choice;
     const checkoutState = fresh ? null : checkout
-      ? { state: checkout, requests: state.checkout?.requests ?? 0, error: checkout === 'failed' ? error ?? null : null, updatedAt: now }
+      // Each report replaces the code: only a waiting checkout carries one (the body check), so paid and failed clear it.
+      ? { state: checkout, requests: state.checkout?.requests ?? 0, error: checkout === 'failed' ? error ?? null : null, updatedAt: now, ...(deviceCode ? { deviceCode } : {}) }
       : state.checkout;
     this.saveSetupState({ ...state, choice, checkout: checkoutState, installer: { stage, error: checkout ? state.installer?.error ?? null : error ?? null, updatedAt: now } }, res);
   };
@@ -1230,7 +1278,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
   /** Only simultaneous read-only bootstrap callers share this work. Owner edits
    * and every committed context change fence it off; write responses always use
    * their own fresh ordered read. No completed snapshot is cached here. */
-  private bootstrapSnapshot(): Promise<WorkViewSnapshot> {
+  readWorkSnapshot(): Promise<WorkViewSnapshot> {
     // File-writing agents and the copy worker can finish outside an HTTP edit.
     // Their cheap signatures participate without scanning the source database.
     const fence = JSON.stringify([currentContextGeneration(), this.ownerReadFence,
@@ -1305,13 +1353,15 @@ export class WorkViewRoutes extends BaseRouteHandler {
    * being extracted now, read from what has landed: goals first, then work (request groups), then rules (the story).
    */
   private setupView(snapshot: WorkViewSnapshot) {
+    const scan = this.setupScan?.state() ?? null;
     const hosted = this.hostedIntent?.state();
-    if (hosted && hosted.state !== 'idle') return { scan: this.setupScan?.state() ?? null, work: this.setupWork(), extraction: hosted };
+    const ranHosted = scan && (scan.uploadedAgents !== null || (scan.done && scan.agents.every(agent => !agent.prompts)));
+    if (ranHosted && hosted && hosted.state !== 'idle') return { scan, work: this.setupWork(), extraction: hosted };
     const refresh = this.readableRefreshStatus();
     const view = snapshot as unknown as { goals?: unknown; story?: { groups?: number; story?: unknown } | null };
     const step = refresh?.state !== 'running' ? null : !view.goals ? 'goals' : !view.story?.groups ? 'work' : 'rules';
     return {
-      scan: this.setupScan?.state() ?? null,
+      scan,
       work: this.setupWork(),
       extraction: refresh ? {
         state: refresh.state, reason: refresh.reason ?? null, step, agent: refresh.agent ?? null,
@@ -1335,6 +1385,11 @@ export class WorkViewRoutes extends BaseRouteHandler {
     if (groupIds.length) {
       const conversationsOf = new Map<string, Array<[string, string]>>();
       for (const [key, groupId] of Object.entries(ledger.groups.conversations as Record<string, string>)) {
+        // A key that is not a conversation key names no conversation, the way an
+        // anchor that is not one names no agent below. The groups file is read
+        // as JSON with no shape check, and a shared member arrives from another
+        // device, so one such key must not throw the whole snapshot away.
+        if (!isConversationKey(key)) continue;
         const [, platform, contentSessionId] = JSON.parse(key) as [string, string, string];
         if (!conversationsOf.has(groupId)) conversationsOf.set(groupId, []);
         conversationsOf.get(groupId)!.push([platform, contentSessionId]);
@@ -1447,9 +1502,9 @@ export class WorkViewRoutes extends BaseRouteHandler {
       rows.push(ruleRowFields({ ...current!, status: action === 'turn-on' ? 'on' : 'off' }));
     } else if (action === 'dismiss') rows.push(ruleRowFields({ ...current!, status: 'dismissed' }));
     else {
-      // Back to the learned suggestion: clearing every saved field lets the story's version show again.
+      // Back to the learned suggestion, with its own words: only its evidence is cleared, for the story's to show again.
       if (!current!.ruleId.startsWith('pref_')) { res.status(409).json({ error: 'Only a learned rule can go back to being a suggestion.', snapshot }); return; }
-      rows.push({ task: `Rule: ${current!.ruleId}`, rule_id: current!.ruleId, scope_tier: null, scope_name: null, when: null, then: null, set_by: null, status: null, source: null, replaced_by: null, replaced_at: null, quotes: null, quotes_total: null, times_seen: null, latest_at: null });
+      rows.push(restoredSuggestionRowFields(current!));
     }
     const project = this.homeProject ?? getProjectContext(homedir()).primary;
     for (const fields of rows) this.appendWorkStateEntry({ project, listName: MY_RULES_LIST, fields });
@@ -1464,10 +1519,10 @@ export class WorkViewRoutes extends BaseRouteHandler {
 
   /** The owner's focus decisions, saved as my-focus rows. Owner rows are never overridden by a refresh. */
   private saveFocus = async (req: Request, res: Response): Promise<void> => {
-    const { action, focusAreaId, name, goal, intoFocusAreaId, focusAreaIds, requestId, expectedVersion } = req.body as z.infer<typeof focusBody>;
+    const { action, focusAreaId, subFocusId, intoSubFocusId, name, goal, intoFocusAreaId, focusAreaIds, requestId, expectedVersion } = req.body as z.infer<typeof focusBody>;
     if (!this.appendWorkStateEntry) { res.status(503).json({ error: 'Saving focus areas is unavailable on this worker.' }); return; }
     // Moving a request looks the request up, and a request can be minutes old: that check reads fresh.
-    const snapshot = await (action === 'move-request' ? this.snapshot() : this.ownerStateSnapshot());
+    const snapshot = await (action === 'move-request' || action === 'move-to-sub-focus' ? this.snapshot() : this.ownerStateSnapshot());
     if (!snapshot.source.connected) { res.status(503).json({ error: 'Local work is unavailable. Reconnect before changing focus areas.' }); return; }
     const areas = (snapshot.focusAreas ?? []) as FocusArea[];
     // ownerEdit serializes this fresh read, version check and every row below with other owner writes.
@@ -1501,6 +1556,36 @@ export class WorkViewRoutes extends BaseRouteHandler {
         if (target.status === 'dismissed' || target.mergedInto) { res.status(409).json({ error: 'Move it to an area that is still in your focus.', snapshot }); return; }
       }
       rows.push(placementRowFields({ anchorConversationKey: request.anchorConversationKey, focusAreaId, placedBy: 'owner', evidence: 'Moved by you in My Work.' }));
+    } else if (action === 'rename-sub-focus' || action === 'merge-sub-focus') {
+      // A live sub focus of a live area: a merged one forwards to its target, and an area that is gone shows none.
+      const area = areas.find(entry => entry.status !== 'dismissed' && !entry.mergedInto && entry.subFocuses.some(subFocus => subFocus.subFocusId === subFocusId));
+      const subFocus = area?.subFocuses.find(entry => entry.subFocusId === subFocusId);
+      if (!area || !subFocus) { this.notFound(res, 'That sub focus is not in your focus areas.'); return; }
+      const ownSubFocusRow = (change: { name?: string; mergedInto?: string | null }) => subFocusRowFields({
+        subFocusId: subFocus.subFocusId, focusAreaId: area.focusAreaId, name: subFocus.name, mergedInto: null, ...change, decidedBy: 'owner',
+      });
+      if (action === 'rename-sub-focus') {
+        if (!name) { this.badRequest(res, 'Write the new name before saving it.'); return; }
+        rows.push(ownSubFocusRow({ name }));
+      } else {
+        if (!intoSubFocusId) { this.badRequest(res, 'Choose the sub focus to merge it into.'); return; }
+        if (intoSubFocusId === subFocus.subFocusId) { this.badRequest(res, 'A sub focus cannot be merged into itself.'); return; }
+        // Only into a live sub focus of the same area: a request's sub focus never takes it out of its area.
+        if (!area.subFocuses.some(entry => entry.subFocusId === intoSubFocusId)) { res.status(409).json({ error: 'Merge it into a sub focus of the same focus area.', snapshot }); return; }
+        rows.push(ownSubFocusRow({ mergedInto: intoSubFocusId }));
+      }
+    } else if (action === 'move-to-sub-focus') {
+      if (!requestId || subFocusId === undefined) { this.badRequest(res, 'Choose the request and the sub focus to move it to.'); return; }
+      const request = snapshot.humanRequests.find(item => item.id === requestId);
+      if (!request) { this.notFound(res, 'That request is not in your work.'); return; }
+      if (!request.anchorConversationKey) { res.status(409).json({ error: 'This request has no conversation to file it under.', snapshot }); return; }
+      // The request's own area as served (merges followed); Other and a request not sorted yet have no sub focuses.
+      const area = request.focusAreaId ? areaById.get(request.focusAreaId) : undefined;
+      if (!area) { res.status(409).json({ error: 'Put this request in a focus area before choosing its sub focus.', snapshot }); return; }
+      if (subFocusId !== null && !area.subFocuses.some(entry => entry.subFocusId === subFocusId)) {
+        res.status(409).json({ error: 'Move it to a sub focus of the area it is in.', snapshot }); return;
+      }
+      rows.push(subFocusPlacementRowFields({ anchorConversationKey: request.anchorConversationKey, subFocusId, focusAreaId: area.focusAreaId, placedBy: 'owner' }));
     } else {
       const area = focusAreaId ? areaById.get(focusAreaId) : undefined;
       if (!area) { this.notFound(res, 'That focus area is not in your focus areas.'); return; }
@@ -1633,8 +1718,9 @@ export class WorkViewRoutes extends BaseRouteHandler {
    * finished before the SubagentStop hook existed). Saved like a hook stop, with
    * its own source, so a later tool call from the agent still reopens it.
    */
-  /** Counts the viewer opening on a page, or switching page, through the worker's own consent-gated, whitelist-scrubbed
-   * telemetry (telemetry.ts), so the page loads no analytics SDK. The report names the page only — never what it showed. */
+  /** Counts the viewer opening on a page, switching page, or opening the hosted offer's plans, through the worker's own
+   * consent-gated, whitelist-scrubbed telemetry (telemetry.ts), so the page loads no analytics SDK. The report names the
+   * page (or the plan setup kept) only — never what it showed. */
   private viewerHostname(req: Request): string {
     const host = (req.hostname || '').trim().toLowerCase();
     return /^[a-z0-9.-]{1,253}$/.test(host) ? host : 'unknown';
@@ -1644,7 +1730,8 @@ export class WorkViewRoutes extends BaseRouteHandler {
     const report = req.body as z.infer<typeof usageBody>;
     const where = { viewer_host: 'local', hostname: this.viewerHostname(req) };
     if (report.event === 'opened') captureEvent('work_view_opened', { view: report.view, ...where });
-    else captureEvent('work_view_switched', { view: report.view, previous_view: report.previousView, ...where });
+    else if (report.event === 'switched') captureEvent('work_view_switched', { view: report.view, previous_view: report.previousView, ...where });
+    else captureEvent('work_view_hosted_plans_viewed', { ...(report.cloudSyncOffer ? { cloud_sync_offer: report.cloudSyncOffer } : {}), ...where });
     res.status(204).end();
   };
 
@@ -1766,7 +1853,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
   /** Starts an on-demand refresh and answers before the run ends, which can take many minutes. */
   private startManualRefresh = async (_req: Request, res: Response): Promise<void> => {
     if (!this.autoRefresh) { res.status(503).json({ error: REFRESH_START_REFUSAL.unavailable }); return; }
-    const started = this.autoRefresh.runNow({ reason: 'manual' });
+    const started = this.autoRefresh.runNow({ reason: OWNER_REFRESH_REASON });
     // runNow decides before its first await: busy now means a run started, and any other answer is already settled.
     if (this.autoRefresh.busy) {
       void started.catch(error => logger.warn('HTTP', 'Manual work-view refresh failed', { error: error instanceof Error ? error.message : String(error) }));
@@ -1951,7 +2038,7 @@ export class WorkViewRoutes extends BaseRouteHandler {
     socket?.on('close', cleanup);
     res.on('error', () => { cleanup(); res.destroy(); });
     let initial: WorkViewSnapshot;
-    try { initial = await (overview ? this.bootstrapSnapshot() : this.snapshot(0, 'event-initial')); }
+    try { initial = await (overview ? this.readWorkSnapshot() : this.snapshot(0, 'event-initial')); }
     catch (error) {
       // An open stream with no first view would look connected forever. Ending it makes the page reconnect.
       logger.warn('HTTP', 'Could not read work view for a new event stream', { error: error instanceof Error ? error.message : String(error) });
@@ -2011,6 +2098,11 @@ export class WorkViewRoutes extends BaseRouteHandler {
     }
     // Mapped time labels age once a minute even while the underlying activity
     // snapshot is cached; this does not renew its source data freshness.
+    // A new deliverable or owner move changes the swipe deck without a stack write.
+    if (snapshot.revision !== this.reviewStackWorkRevision) {
+      this.reviewStackWorkRevision = snapshot.revision;
+      this.publishReviewStackChanged();
+    }
     const overviewSignature = `${signature}:${Math.floor(Date.now() / 60_000)}`;
     if (this.overviewClients.size && overviewSignature !== this.overviewSignature) {
       this.overviewSignature = overviewSignature;
@@ -2046,6 +2138,11 @@ export class WorkViewRoutes extends BaseRouteHandler {
 
   publishSyncStatus(sync: ViewerSyncStatus): void {
     this.broadcast('sync_status', { sync });
+  }
+
+  publishReviewStackChanged(): void {
+    // The shared event stream carries no cards, IDs or decisions. Readers use the guarded private route.
+    this.broadcast('review-stack-changed', {});
   }
 
   /**

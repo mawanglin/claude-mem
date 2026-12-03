@@ -1,12 +1,13 @@
-import { afterAll, afterEach, beforeEach, describe, expect, it, mock } from 'bun:test';
+import { afterAll, afterEach, beforeEach, describe, expect, it, mock, spyOn } from 'bun:test';
 import { Database } from 'bun:sqlite';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import * as realPaths from '../../src/shared/paths.js';
 import { buildRefreshTask, resolveRefreshAgents } from '../../src/services/work-view/refresh-task.js';
 import { runAgentTask, type AgentTask } from '../../src/services/agent-runner/run.js';
 import type { UsableAgent } from '../../src/services/agent-runner/detect.js';
+import { logger } from '../../src/utils/logger.js';
 import { everyRequestInOther, focusWriter } from '../helpers/fake-focus-writer.js';
 
 /**
@@ -31,14 +32,14 @@ mock.module('../../src/shared/paths.js', () => ({
   USER_SETTINGS_PATH: settingsPath,
 }));
 
-interface FetchCall { url: string; body: Record<string, unknown> }
+interface FetchCall { url: string; body: Record<string, unknown>; signal: AbortSignal }
 
 /** The provider's answer, or a refusal when `status` is set. */
 function fakeFetch(replies: Array<{ status?: number; text?: string }>): { calls: FetchCall[] } {
   const calls: FetchCall[] = [];
   const original = globalThis.fetch;
   globalThis.fetch = (async (input: any, init: any = {}) => {
-    calls.push({ url: String(input), body: JSON.parse(String(init.body ?? '{}')) });
+    calls.push({ url: String(input), body: JSON.parse(String(init.body ?? '{}')), signal: init.signal });
     const reply = replies[Math.min(calls.length - 1, replies.length - 1)];
     const text = reply.text ?? JSON.stringify({ choices: [{ message: { content: 'the provider answer' } }] });
     return new Response(text, { status: reply.status ?? 200, headers: { 'content-type': 'application/json' } });
@@ -110,8 +111,36 @@ describe('the My Work refresh on an API provider', () => {
     for (const provider of ['openrouter', 'openai-compatible', 'cmem']) {
       await withApiProvider(provider, dir => {
         writeFileSync(join(dir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_PROVIDER: provider, CLAUDE_MEM_WORK_VIEW_AGENT: 'api' }));
-        expect(resolveRefreshAgents(dir)).toEqual({ allowedAgents: ['api'], preferredAgent: 'api', stayOnFirstUsableAgent: true });
+        expect(resolveRefreshAgents(dir)).toEqual({ allowedAgents: ['api'], preferredAgent: 'api', stayOnFirstUsableAgent: true, apiLimits: { timeoutMs: 600_000, maxOutputTokens: 16_000 } });
       });
+    }
+  });
+
+  it('CLAUDE_MEM_WORK_VIEW_AGENT=all carries the same API limits, since it can fall through to the api agent', async () => {
+    await withApiProvider('openai-compatible', dir => {
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_WORK_VIEW_AGENT: 'all',
+        CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: '1800000', CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: '32000',
+      }));
+      expect(resolveRefreshAgents(dir).apiLimits).toEqual({ timeoutMs: 1_800_000, maxOutputTokens: 32_000 });
+    });
+  });
+
+  it('an invalid limit warns once, naming the default it uses', async () => {
+    const warn = spyOn(logger, 'warn').mockImplementation(() => {});
+    try {
+      await withApiProvider('openai-compatible', dir => {
+        writeFileSync(join(dir, 'settings.json'), JSON.stringify({
+          CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_WORK_VIEW_AGENT: 'api', CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: '16k-warn-once',
+        }));
+        expect(resolveRefreshAgents(dir).apiLimits?.maxOutputTokens).toBe(16_000);
+        expect(resolveRefreshAgents(dir).apiLimits?.maxOutputTokens).toBe(16_000);
+      });
+      const warnings = warn.mock.calls.filter(call => String(call[1]).includes('CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS'));
+      expect(warnings).toHaveLength(1);
+      expect(warnings[0][2]).toMatchObject({ value: '16k-warn-once', default: 16_000 });
+    } finally {
+      warn.mockRestore();
     }
   });
 
@@ -122,12 +151,82 @@ describe('the My Work refresh on an API provider', () => {
     });
   });
 
+  it('runs setup on an explicitly selected own endpoint and requires a separate choice for cmem.ai', async () => {
+    await withApiProvider('openai-compatible', async dir => {
+      const task: AgentTask = { reason: 'setup-scan', cwd: dir, allowedAgents: ['api'],
+        claudeCode: { plugins: [], tools: [], allowedTools: [], readableFolders: [] }, run: ask => ask('fixture prompt', {}) };
+      const calls = fakeFetch([{}]).calls;
+      for (const baseUrl of ['http://localhost:1234/v1', 'https://cmem.ai/api/v1']) {
+        writeFileSync(settingsPath, JSON.stringify({ CLAUDE_MEM_PROVIDER: 'openai-compatible',
+          CLAUDE_MEM_OPENAI_COMPAT_BASE_URL: baseUrl, CLAUDE_MEM_OPENAI_COMPAT_MODEL: 'fixture-model',
+          CLAUDE_MEM_OPENAI_COMPAT_API_KEY: 'fixture' }));
+        expect((await runAgentTask(task)).state).toBe(baseUrl.startsWith('http:') ? 'ok' : 'waiting-for-agent');
+      }
+      expect(calls.map(call => new URL(call.url).hostname)).toEqual(['localhost']);
+    });
+  });
+
   it('the task the worker builds carries the API agent once the owner opts in', async () => {
     await withApiProvider('openrouter', dir => {
       writeFileSync(join(dir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_WORK_VIEW_AGENT: 'api' }));
       const task = buildRefreshTask({ localDeviceId: () => '', needs: { due: 0, ungrouped: 1, goalsStale: false, unplaced: 0, needed: true }, reason: 'scheduled', dataDir: dir, ledgerDir: dir, pluginRoot: PLUGIN_ROOT, openDatabase: handle(fixtureDatabase()), now: () => NOW, saveFocus: focusWriter(fixtureDatabase()).save });
       expect(task.allowedAgents).toEqual(['api']);
       expect(task.preferredAgent).toBe('api');
+    });
+  });
+
+  it.each([
+    { name: 'defaults', file: {}, env: {}, timeoutMs: 600_000, tokens: 16_000 },
+    {
+      name: 'settings file',
+      file: { CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: 1_800_000, CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: '100000' },
+      env: {}, timeoutMs: 1_800_000, tokens: 100_000,
+    },
+    {
+      name: 'environment overrides',
+      file: { CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: '3000', CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: 2048 },
+      env: { CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: '900000', CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: '32000' },
+      timeoutMs: 900_000, tokens: 32_000,
+    },
+    {
+      name: 'overflowing timeout',
+      file: { CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: 2 ** 31, CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: 512 },
+      env: {}, timeoutMs: 600_000, tokens: 512,
+    },
+    {
+      name: 'invalid token count',
+      file: { CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: 750, CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: '16k' },
+      env: {}, timeoutMs: 750, tokens: 16_000,
+    },
+  ])('applies the expected token cap and deadline across a compatibility resend ($name)', async ({ file, env, timeoutMs, tokens }) => {
+    await withApiProvider('openai-compatible', async dir => {
+      writeFileSync(settingsPath, JSON.stringify({
+        CLAUDE_MEM_PROVIDER: 'openai-compatible', CLAUDE_MEM_OPENAI_COMPAT_BASE_URL: 'http://localhost:1234/v1',
+        CLAUDE_MEM_OPENAI_COMPAT_MODEL: 'local/model', CLAUDE_MEM_WORK_VIEW_AGENT: 'api', ...file,
+      }));
+      Object.assign(process.env, env);
+      const task = buildRefreshTask({
+        reason: 'manual', dataDir: dir, ledgerDir: dir, pluginRoot: PLUGIN_ROOT,
+        needs: { due: 0, ungrouped: 1, goalsStale: false, unplaced: 0, needed: true },
+        localDeviceId: () => '', openDatabase: fixtureDatabase,
+      });
+      const { calls } = fakeFetch([
+        { status: 400, text: "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead." },
+        { text: JSON.stringify({ choices: [{ finish_reason: 'length', message: { content: 'incomplete' } }] }) },
+      ]);
+      const deadline = new AbortController().signal;
+      const timer = spyOn(AbortSignal, 'timeout').mockReturnValue(deadline);
+      try {
+        const result = await runAgentTask({ ...task, run: ask => ask('question', {}) });
+        expect(result.error).toContain(`${tokens}-token answer limit`);
+        expect(timer.mock.calls).toEqual([[timeoutMs]]);
+        expect(calls).toHaveLength(2);
+        expect(calls.every(call => call.signal === deadline)).toBe(true);
+        expect(calls[0].body.max_tokens).toBe(tokens);
+        expect(calls[0].body.max_completion_tokens).toBeUndefined();
+        expect(calls[1].body.max_tokens).toBeUndefined();
+        expect(calls[1].body.max_completion_tokens).toBe(tokens);
+      } finally { timer.mockRestore(); }
     });
   });
 
@@ -237,6 +336,56 @@ describe('the My Work refresh on an API provider', () => {
       // The API agent has no Read tool, so the input files travel with the question.
       expect(prompts.some(prompt => prompt.includes('The following input files are supplied inline'))).toBe(true);
       expect(prompts.some(prompt => prompt.includes('You have no memory tools'))).toBe(true);
+    });
+  });
+
+  it('an answer cut off at the token limit is kept in failed-answers/ and the failure names the file', async () => {
+    await withApiProvider('openrouter', async dir => {
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_WORK_VIEW_AGENT: 'api' }));
+      const database = fixtureDatabase();
+      const task = buildRefreshTask({ localDeviceId: () => '', needs: { due: 0, ungrouped: 1, goalsStale: false, unplaced: 0, needed: true }, reason: 'scheduled', dataDir: dir, ledgerDir: dir, pluginRoot: PLUGIN_ROOT, openDatabase: handle(database), now: () => NOW, saveFocus: focusWriter(database).save });
+      // The API agent's truncation refusal, carrying the partial answer the way askApiTarget throws it (#6432).
+      // Before the fix this error left the run with no trace of the answer: only parse and validation
+      // refusals were kept, so a degenerating model was invisible in failed-answers/.
+      const partial = '{"groups": [{"title": "Release cards", "conversations": [   ';
+      const ask = async (prompt: string) => {
+        if (prompt.includes('Do only section 1')) {
+          throw Object.assign(new Error('the OpenAI-compatible endpoint stopped at the 16000-token answer limit (finish reason: length); the answer is incomplete.'), { rawAnswer: partial });
+        }
+        return JSON.stringify({ narrative: 'Started.', preferences: [] });
+      };
+      const error = await task.run(ask, 'api').then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/^grouping \(raw answer: .+failed-answers.+grouping-api\.txt\): /);
+      expect((error as { answerRefused?: boolean }).answerRefused).toBe(true);
+      const saved = readdirSync(join(dir, 'failed-answers'));
+      expect(saved.length).toBe(1);
+      expect(readFileSync(join(dir, 'failed-answers', saved[0]), 'utf8')).toBe(partial);
+    });
+  });
+
+  it('a review answer cut off at the token limit is kept in failed-answers/ and the failure names the file', async () => {
+    await withApiProvider('openrouter', async dir => {
+      writeFileSync(join(dir, 'settings.json'), JSON.stringify({ CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_WORK_VIEW_AGENT: 'api' }));
+      const database = fixtureDatabase();
+      const task = buildRefreshTask({ localDeviceId: () => '', needs: { due: 0, ungrouped: 1, goalsStale: false, unplaced: 0, needed: true }, reason: 'scheduled', dataDir: dir, ledgerDir: dir, pluginRoot: PLUGIN_ROOT, openDatabase: handle(database), now: () => NOW, saveFocus: focusWriter(database).save });
+      // reviewBatch asks directly, outside askAndSave, so its cut-off answers need the same keeping:
+      // before the fix the partial review text was lost and the failure named no file.
+      const partial = '{"reviews": [{"groupId": "g1", "state": "in-progress", "summary": "Started revi';
+      const ask = async (prompt: string) => {
+        if (prompt.includes('Do only section 1')) return JSON.stringify({ groups: [{ title: 'Release cards', conversations: [key('a')] }] });
+        if (prompt.includes('Do only section 2')) {
+          throw Object.assign(new Error('the OpenAI-compatible endpoint stopped at the 16000-token answer limit (finish reason: length); the answer is incomplete.'), { rawAnswer: partial });
+        }
+        return JSON.stringify({ narrative: 'Started.', preferences: [] });
+      };
+      const error = await task.run(ask, 'api').then(() => null, (caught: unknown) => caught);
+      expect(error).toBeInstanceOf(Error);
+      expect((error as Error).message).toMatch(/^review \(raw answer: .+failed-answers.+review-api\.txt\): /);
+      expect((error as { answerRefused?: boolean }).answerRefused).toBe(true);
+      const saved = readdirSync(join(dir, 'failed-answers'));
+      expect(saved.length).toBe(1);
+      expect(readFileSync(join(dir, 'failed-answers', saved[0]), 'utf8')).toBe(partial);
     });
   });
 });

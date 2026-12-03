@@ -30,6 +30,7 @@ import {
   tryAdmitQuotaProbe,
 } from '../../src/shared/quota-cooldown.js';
 import { isCmemGatewayUrl } from '../../src/shared/cmem-gateway.js';
+import { noteCmemCapExhausted } from '../../src/shared/cmem-cap-probe.js';
 import { setClaudeFallbackReadinessForTesting } from '../../src/shared/claude-fallback-readiness.js';
 import { paths } from '../../src/shared/paths.js';
 import { logger } from '../../src/utils/logger.js';
@@ -61,6 +62,12 @@ const ENV_KEYS = [
   'CODEX_HOME',
   'CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER',
   'CLAUDE_MEM_QUOTA_FALLBACK_MODEL',
+  'CLAUDE_MEM_OPENAI_COMPAT_PRESET',
+  'CLAUDE_MEM_OPENAI_COMPAT_BASE_URL',
+  'CLAUDE_MEM_OPENAI_COMPAT_MODEL',
+  'CLAUDE_MEM_OPENAI_COMPAT_API_KEY',
+  'CLAUDE_MEM_OPENAI_COMPAT_API_KEYS',
+  'CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION',
 ] as const;
 
 describe('provider-dispatch', () => {
@@ -101,6 +108,34 @@ describe('provider-dispatch', () => {
     it('returns openrouter when selected, keyed, and no fallback is recorded', () => {
       pinOpenRouterEnv();
       expect(getSelectedProvider()).toBe('openrouter');
+    });
+
+    it('uses the signed-in Codex plan, then the configured backup, and pauses when neither can serve', () => {
+      const codexHome = mkdtempSync(join(tmpdir(), 'codex-cmem-cap-'));
+      const previousReadiness = setClaudeFallbackReadinessForTesting(() => false);
+      try {
+        pinOpenRouterEnv({ CODEX_HOME: codexHome, CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: '' });
+        noteCmemCapExhausted();
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'openrouter', gatewayProbeClaimId: null, capBlocked: true,
+        });
+        setClaudeFallbackReadinessForTesting(() => true);
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'claude', gatewayProbeClaimId: null, fallbackFrom: 'openrouter',
+        });
+        writeFileSync(join(codexHome, 'auth.json'), JSON.stringify({
+          auth_mode: 'chatgpt', tokens: { access_token: 'fixture' },
+        }), { mode: 0o600 });
+        expect(getSelectedProvider('codex')).toBe('codex');
+        expect(selectProviderForGenerator('codex')).toEqual({
+          provider: 'codex', gatewayProbeClaimId: null, fallbackFrom: 'openrouter',
+        });
+        process.env.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER = 'off';
+        expect(selectProviderForGenerator('codex').capBlocked).toBe(true);
+      } finally {
+        setClaudeFallbackReadinessForTesting(previousReadiness);
+        rmSync(codexHome, { recursive: true, force: true });
+      }
     });
 
     it('returns claude when the fallback marker is set on a cmem-gateway config', () => {
@@ -147,6 +182,40 @@ describe('provider-dispatch', () => {
       process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
       process.env.CLAUDE_MEM_OPENROUTER_API_KEY = '';
       expect(getSelectedProvider()).toBe('claude');
+    });
+  });
+
+  describe('a session-selected model in provider dispatch', () => {
+    // A bare `custom` endpoint has no default model: only the opted-in session
+    // id can make it a primary. Without one, dispatch must keep falling through
+    // to Claude exactly as before.
+    const pinBareCustomEndpoint = (gate: string) => {
+      resetQuotaCooldownsForTesting();
+      process.env.CLAUDE_MEM_PROVIDER = 'openai-compatible';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_PRESET = 'custom';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL = 'https://custom.example.com/v1';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEY = 'fixture-key';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_API_KEYS = '';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL = '';
+      process.env.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION = gate;
+      process.env.CLAUDE_MEM_OPENROUTER_API_KEY = '';
+      process.env.CLAUDE_MEM_GEMINI_API_KEY = '';
+    };
+
+    it('selects openai-compatible when a session model is threaded and the opt-in is on', () => {
+      pinBareCustomEndpoint('true');
+      expect(getSelectedProvider(undefined, 'session-model')).toBe('openai-compatible');
+      expect(selectProviderForGenerator(undefined, 'session-model').provider).toBe('openai-compatible');
+    });
+
+    it('keeps the strict claude fall-through with no id or with the opt-in off', () => {
+      pinBareCustomEndpoint('true');
+      expect(getSelectedProvider()).toBe('claude');
+      expect(selectProviderForGenerator().provider).toBe('claude');
+
+      pinBareCustomEndpoint('false');
+      expect(getSelectedProvider(undefined, 'session-model')).toBe('claude');
+      expect(selectProviderForGenerator(undefined, 'session-model').provider).toBe('claude');
     });
   });
 

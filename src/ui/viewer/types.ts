@@ -1,3 +1,5 @@
+import type { OpenAICompatReasoningEffort } from '../provider-options.js';
+
 export interface Observation {
   id: number;
   memory_session_id: string;
@@ -99,6 +101,13 @@ export interface SessionCatalogEntry {
    * session has no summary yet. Missing (undefined) from an older worker, so the row keeps its 15.x title (G19).
    */
   summary_title?: string | null;
+  /**
+   * How the session opened: its first prompt, trimmed and cut to 120 characters (GET /api/sessions from the worker and
+   * the server runtime; sessionFirstPrompt in src/shared/session-first-prompt.ts). `null` when there is none or it was
+   * an image-only send. Missing from a worker older than the Phase 11 design pass (17.0.2 and before). The name of a
+   * session with no custom title and no summary.
+   */
+  first_prompt?: string | null;
   started_at_epoch: number;
   item_count: number;
 }
@@ -123,7 +132,6 @@ export interface StreamEvent {
   summary?: Summary;
   prompt?: UserPrompt;
   isProcessing?: boolean;
-  queueDepth?: number;
   itemType?: FeedItemType;
   id?: number;
   /** session_deleted */
@@ -146,6 +154,7 @@ export interface Settings {
 
   CLAUDE_MEM_PROVIDER?: string;
   CLAUDE_MEM_OBSERVER_ENABLED?: string;
+  CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS?: string;
   CLAUDE_MEM_MEDIA_CAPTURE_ENABLED?: string;
   CLAUDE_MEM_CLAUDE_AUTH_METHOD?: string;
   CLAUDE_MEM_CODEX_MODEL?: string;
@@ -165,7 +174,9 @@ export interface Settings {
   CLAUDE_MEM_OPENAI_COMPAT_API_KEYS?: string;
   CLAUDE_MEM_OPENAI_COMPAT_BASE_URL?: string;
   CLAUDE_MEM_OPENAI_COMPAT_MODEL?: string;
+  CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL?: string;
   CLAUDE_MEM_OPENAI_COMPAT_REASONING?: string;
+  CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT?: '' | OpenAICompatReasoningEffort;
   CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER?: string;
   CLAUDE_MEM_QUOTA_FALLBACK_MODEL?: string;
   CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD?: string;
@@ -188,6 +199,9 @@ export interface Settings {
   CLAUDE_CODE_PATH?: string;
   /** Written by `npx claude-mem teambrain join`; read-only here. Set once this install is in a team. */
   CLAUDE_MEM_TEAMBRAIN_URL?: string;
+  /** Read-only here. Older Cloud Sync installs may have a hub URL and no plan label. */
+  CLAUDE_MEM_PRO_PLAN?: string;
+  CLAUDE_MEM_CLOUD_SYNC_HUB_URL?: string;
 
   CLAUDE_MEM_BACKUP_ENABLED?: string;
   CLAUDE_MEM_BACKUP_INTERVAL_HOURS?: string;

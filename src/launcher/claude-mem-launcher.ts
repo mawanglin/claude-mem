@@ -7,7 +7,7 @@
  * `<root>/scripts/worker-service.cjs <args…>` under Bun with the same argv
  * (plus the hook's stdin for `hook`, which runs the hook-only
  * `<root>/scripts/hook-service.cjs` instead when the plugin ships it), and fail open (exit 0 + one stderr line)
- * on every failure. Subcommands are never interpreted here, so new worker
+ * on hook failures. The local messages command returns its actual status. Subcommands are never interpreted here, so new worker
  * subcommands work without recompiling the on-PATH binary.
  *
  * VERSION-STABLE: the compiled binary sits on PATH and is not refreshed by
@@ -24,7 +24,7 @@
  * `bun build --compile` binary (process.argv[0..1] is runtime + entry in both).
  */
 import { spawn, type SpawnOptions } from 'child_process';
-import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from 'fs';
+import { appendFileSync, chmodSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync } from 'fs';
 import { homedir } from 'os';
 import { basename, dirname, join, resolve } from 'path';
 import { LAUNCHER_PROTOCOL } from './launcher-protocol.js';
@@ -35,14 +35,19 @@ import { expandHome } from '../shared/expand-home.js';
 const IS_WINDOWS = process.platform === 'win32';
 const STDIN_COLLECTION_TIMEOUT_MS = 5000;
 const USAGE_TEXT = 'usage: claude-mem hook <platform> <event> | claude-mem <worker-service subcommand> | claude-mem --version';
+const isMessagesCommand = process.argv[2] === 'messages';
 const FORWARDED_SIGNALS: NodeJS.Signals[] = ['SIGTERM', 'SIGINT', 'SIGHUP'];
 
 /**
  * Fail-open exit, matching hookCommand() in the CLI hook pipeline: an unexpected claude-mem
  * failure never blocks the user. Exit 2 means "block" to Claude Code (dropped
- * prompt, denied tool, Stop re-wake loop), so this launcher never exits 2.
+ * prompt, denied tool, Stop re-wake loop), so a hook never exits 2.
  */
-function exitContinuingWithoutMemory(reason: string): never {
+function exitOnLauncherFailure(reason: string, exitCode = 1): never {
+  if (isMessagesCommand) {
+    process.stderr.write(`claude-mem: ${reason}\n`);
+    process.exit(exitCode);
+  }
   process.stderr.write(`claude-mem: ${reason}, continuing without memory\n`);
   process.exit(0);
 }
@@ -139,7 +144,11 @@ function isPluginDisabledInClaudeSettings(): boolean {
   try {
     const settingsPath = join(resolveClaudeConfigDirectory(), 'settings.json');
     if (!existsSync(settingsPath)) return false;
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+    // Strip a UTF-8 BOM, as parseJsonWithBom does for the same file in
+    // src/shared/plugin-state.ts: an editor that saves with a BOM (Notepad,
+    // PowerShell) would otherwise fail JSON.parse here, and this fast path
+    // would spawn Bun for a plugin the worker then refuses to start.
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8').replace(/^\uFEFF/, ''));
     return Boolean(
       settings &&
       settings.enabledPlugins &&
@@ -232,8 +241,8 @@ function collectStdin(): Promise<Buffer | null> {
 /**
  * Issue #2188: an empty hook payload once got masked by a `|| '{}'` fallback,
  * hiding broken-shell captures. Surface it on stderr, persist it to
- * runner-errors.log, and drop the CAPTURE_BROKEN marker the next session-start
- * hint reads. Exit 0: the marker file, not the exit code, is the durable signal.
+ * runner-errors.log. Exit 0: the log entry, not the exit code, is the durable
+ * record.
  */
 function reportEmptyStdinAndExit(stdinData: Buffer | null, workerScriptPath: string, pluginRoot: string): never {
   // expandHome, as in neutralBunSpawnCwd: a `~/x` data dir must not become a
@@ -262,8 +271,6 @@ function reportEmptyStdinAndExit(stdinData: Buffer | null, workerScriptPath: str
     const logsDir = join(dataDir, 'logs');
     mkdirSync(logsDir, { recursive: true });
     appendFileSync(join(logsDir, 'runner-errors.log'), diagnostic + '\n\n');
-    mkdirSync(dataDir, { recursive: true });
-    writeFileSync(join(dataDir, 'CAPTURE_BROKEN'), diagnostic + '\n');
   } catch (writeError) {
     process.stderr.write(`[claude-mem-launcher] failed to persist diagnostic: ${writeError instanceof Error ? writeError.message : writeError}\n`);
   }
@@ -298,12 +305,13 @@ function neutralBunSpawnCwd(): string {
 
 async function runThroughWorker(workerServiceArguments: string[]): Promise<never> {
   if (isToolHookDisabledByEnvironment(workerServiceArguments) || isPluginDisabledInClaudeSettings()) {
+    if (isMessagesCommand) exitOnLauncherFailure('plugin is disabled');
     process.exit(0);
   }
 
   const pluginRoot = resolvePluginRootForLauncher();
   if (!pluginRoot) {
-    exitContinuingWithoutMemory('plugin scripts not found');
+    exitOnLauncherFailure('plugin scripts not found');
   }
   const workerScriptPath = join(pluginRoot, 'scripts', 'worker-service.cjs');
   // A hook is a short-lived process: parsing the whole worker bundle for it costs
@@ -316,7 +324,7 @@ async function runThroughWorker(workerServiceArguments: string[]): Promise<never
 
   const bunRuntime = await selectBunRuntime();
   if (!bunRuntime) {
-    exitContinuingWithoutMemory('Bun not found (install Bun, then restart your terminal)');
+    exitOnLauncherFailure('Bun not found (install Bun, then restart your terminal)');
   }
 
   // Only `hook` carries a payload. Every other subcommand (start, stop, …) gets
@@ -367,14 +375,14 @@ async function runThroughWorker(workerServiceArguments: string[]): Promise<never
     }
 
     child.on('error', (spawnError) => {
-      exitContinuingWithoutMemory(`failed to start Bun (${spawnError.message})`);
+      exitOnLauncherFailure(`failed to start Bun (${spawnError.message})`);
     });
 
     child.on('close', (exitCode, exitSignal) => {
       if (exitCode === 0) {
         process.exit(0);
       }
-      exitContinuingWithoutMemory(`worker exited ${exitSignal ?? exitCode}`);
+      exitOnLauncherFailure(`worker exited ${exitSignal ?? exitCode}`, exitCode ?? 1);
     });
 
     if (child.stdin) {
@@ -412,7 +420,7 @@ async function main(): Promise<void> {
 }
 
 main().catch((unexpectedError: unknown) => {
-  exitContinuingWithoutMemory(
+  exitOnLauncherFailure(
     `launcher error (${unexpectedError instanceof Error ? unexpectedError.message : String(unexpectedError)})`,
   );
 });

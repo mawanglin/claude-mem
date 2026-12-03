@@ -718,6 +718,8 @@ export class SyncClient {
           `${this.hubUrl}/v1/sync/changes?since=${cursor}&limit=${this.pageLimit}`,
           {
             method: 'GET',
+            // Token-bearing: never follow a redirect to another origin.
+            redirect: 'error',
             headers: this.hubHeaders(),
             // Plain short request — never a held connection (directive #4).
             signal: AbortSignal.timeout(Math.max(1, Math.min(this.requestTimeoutMs, remaining))),
@@ -732,13 +734,14 @@ export class SyncClient {
           throw new Error('sync hub pull: malformed /changes response');
         }
         const epoch = assertCanonicalDecimal(page.epoch);
-        assertCanonicalDecimal(page.head_seq);
+        const headSeq = assertCanonicalDecimal(page.head_seq);
         if (typeof page.more !== 'boolean') throw new Error('sync hub pull: more must be boolean');
         if (this.stopped) return;
 
         const decodedOps = decodeChanges(page.ops);
         const result = this.apply.applyOps(decodedOps, {
           epoch,
+          headSeq,
           requireContiguous: true,
         });
         pages++;
@@ -936,6 +939,7 @@ export class SyncClient {
   private async fetchRealtimeGrant(): Promise<RealtimeGrant> {
     const res = await this.fetchImpl(`${this.hubUrl}/v1/sync/realtime-token`, {
       method: 'POST',
+      redirect: 'error',
       headers: this.hubHeaders(),
       signal: AbortSignal.timeout(this.requestTimeoutMs),
     });

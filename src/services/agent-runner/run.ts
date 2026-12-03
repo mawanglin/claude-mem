@@ -37,16 +37,18 @@
  */
 
 import { randomBytes, randomUUID } from 'crypto';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from 'fs';
 import { homedir, tmpdir } from 'os';
 import { dirname, isAbsolute, join, relative, resolve } from 'path';
 import { query, type CanUseTool, type Options, type SdkPluginConfig } from '@anthropic-ai/claude-agent-sdk';
 import { buildIsolatedEnvWithFreshOAuth, buildOpenCodeEnv } from '../../shared/EnvManager.js';
-import { stripJsonComments, stripUtf8Bom } from '../../shared/atomic-json.js';
+import { readOpenCodeHostConfig } from '../../shared/opencode-host-config.js';
 import { sanitizeEnv } from '../../supervisor/env-sanitizer.js';
 import { logger } from '../../utils/logger.js';
 import { runtimeReadRoots } from './runtime-read-roots.js';
 import { cutOutputText, detectUsableAgents, GEMINI_NO_MCP_SERVERS, runCommand, type CommandResult, type UsableAgent, type UsableAgentId } from './detect.js';
+import { isCmemGatewayUrl } from '../../shared/cmem-gateway.js';
+import type { ApiAgentLimits } from '../../shared/api-agent-limits.js';
 import { ApiProviderError, askApiTarget, resolveApiTarget } from './api-agent.js';
 import { WAITING_FOR_AGENT_REASON } from '../../shared/work-view-refresh-reasons.js';
 
@@ -99,6 +101,8 @@ export interface AgentTask {
   /** Working directory for every backend (My Work's refresh: the work-view folder). */
   cwd: string;
   claudeCode: ClaudeCodeTaskOptions;
+  /** Request deadline and answer cap for this task's API agent. */
+  apiLimits?: ApiAgentLimits;
   /** Drives the agent step by step; returns a short result line. */
   run: (ask: AskAgent, agent: TaskAgentId) => Promise<string>;
   /** Input every backend reads, prepared once a logged-in agent is found (e.g. the owner's prompts file). */
@@ -397,27 +401,19 @@ export function opencodeAnswer(stdout: string): string {
  * may be the only place a provider the owner configured is described. Tools,
  * plugins, MCP servers and agents are deliberately not carried over; the run's
  * own config replaces those. An unreadable or absent config yields nothing, and
- * the CLI then falls back to its own defaults as before.
+ * the CLI then falls back to its own defaults as before. No project config is
+ * read: the run is isolated from the task folder's own `opencode.json`, and an
+ * explicit `OPENCODE_CONFIG` replaces the global config outright rather than
+ * merging with it, as this reader always did.
  */
 export function readOpenCodeUserConfig(): { model?: string; provider?: Record<string, unknown> } {
-  const configDirectory = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode');
-  const candidates = [
-    process.env.OPENCODE_CONFIG,
-    join(configDirectory, 'opencode.json'),
-    join(configDirectory, 'opencode.jsonc'),
-  ].filter((path): path is string => typeof path === 'string' && path.length > 0);
-  for (const path of candidates) {
-    try {
-      if (!existsSync(path)) continue;
-      const parsed = JSON.parse(stripJsonComments(stripUtf8Bom(readFileSync(path, 'utf8')))) as Record<string, unknown>;
-      const model = typeof parsed.model === 'string' && parsed.model.trim() ? parsed.model : undefined;
-      const provider = parsed.provider && typeof parsed.provider === 'object' && !Array.isArray(parsed.provider)
-        ? parsed.provider as Record<string, unknown>
-        : undefined;
-      return { ...(model ? { model } : {}), ...(provider ? { provider } : {}) };
-    } catch { /* an unreadable user config must not fail the step */ }
-  }
-  return {};
+  const configDir = join(process.env.XDG_CONFIG_HOME || join(homedir(), '.config'), 'opencode');
+  const { model, provider } = readOpenCodeHostConfig({
+    configDir,
+    includeProject: false,
+    explicitConfigMode: 'replace',
+  });
+  return { ...(model ? { model } : {}), ...(provider ? { provider } : {}) };
 }
 
 /**
@@ -571,17 +567,28 @@ function apiAsk(agent: TaskAgent, task: AgentTask, dependencies: AgentRunnerDepe
   const sessionId = randomUUID();
   return async (prompt, models, answerSchema) => {
     if (refused) throw refused;
-    const resolution = resolveApiTarget();
+    const resolution = targetForTask(task);
     if (!resolution.target) {
       throw new Error(`The selected API provider cannot answer this step: ${resolution.reason}`);
     }
     try {
-      return await askApiTarget(resolution.target, prompt, { model: models.api?.model, answerSchema, sessionId });
+      return await askApiTarget(resolution.target, prompt, { model: models.api?.model, answerSchema, sessionId, limits: task.apiLimits });
     } catch (error) {
       if (error instanceof ApiProviderError && [401, 402, 403, 429].includes(error.status)) refused = error;
       throw error;
     }
   };
+}
+
+const agentNames: Record<TaskAgentId, string> = { 'claude-code': 'Claude Code', codex: 'Codex', gemini: 'Gemini', opencode: 'OpenCode', api: 'the selected API provider' };
+
+
+function targetForTask(task: AgentTask): ReturnType<typeof resolveApiTarget> {
+  const target = resolveApiTarget();
+  if (task.reason === 'setup-scan' && isCmemGatewayUrl(target.target?.url)) {
+    return { target: null, reason: 'Hosted setup requires an upload choice.' };
+  }
+  return target;
 }
 
 /**
@@ -590,8 +597,6 @@ function apiAsk(agent: TaskAgent, task: AgentTask, dependencies: AgentRunnerDepe
  * when a run fails, not when the agent's answer was refused, and never when the task stays on its first agent. Never throws. With no logged-in agent it returns
  * `waiting-for-agent` and runs nothing.
  */
-const agentNames: Record<TaskAgentId, string> = { 'claude-code': 'Claude Code', codex: 'Codex', gemini: 'Gemini', opencode: 'OpenCode', api: 'the selected API provider' };
-
 export async function runAgentTask(task: AgentTask, overrides: Partial<AgentRunnerDependencies> = {}): Promise<AgentRunResult> {
   const autoApprovedFileTools = task.claudeCode.allowedTools.filter(tool => FILE_TOOLS.includes(tool));
   if (autoApprovedFileTools.length) throw new Error(`Agent task ${task.reason} auto-approves ${autoApprovedFileTools.join(', ')}, which would read anywhere on disk; name readableFolders instead.`);
@@ -608,7 +613,7 @@ export async function runAgentTask(task: AgentTask, overrides: Partial<AgentRunn
     .filter(agent => !localAllowed || localAllowed.includes(agent.id));
   // The API provider is usable only when it is configured. When it is not, the agent is left out
   // entirely: the task waits for it, and it never falls back to a local CLI.
-  const api = wantsApi ? resolveApiTarget() : null;
+  const api = wantsApi ? targetForTask(task) : null;
   const apiAgent: TaskAgent | null = api?.target
     ? { id: 'api', path: null, authenticated: true, reason: `${api.target.provider}: ${api.target.url}` }
     : null;

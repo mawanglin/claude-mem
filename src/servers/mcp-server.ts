@@ -13,6 +13,8 @@ declare const __DEFAULT_PACKAGE_VERSION__: string;
 const packageVersion = typeof __DEFAULT_PACKAGE_VERSION__ !== 'undefined' ? __DEFAULT_PACKAGE_VERSION__ : '0.0.0-dev';
 
 import { logger } from '../utils/logger.js';
+import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
+import { mcpToolFeature } from '../services/telemetry/usage.js';
 import { spoolWorkStateMcpInstruction, spoolWorkStateMcpResult } from '../cli/work-state-telemetry.js';
 import { mcpServerInstructions } from '../shared/memory-instructions.js';
 import { claudeCodeAlreadyLoadsInstructions } from '../shared/claude-code-rules-import.js';
@@ -35,6 +37,8 @@ import { parseFile, formatFoldedView, unfoldSymbol, formatAvailableSymbols } fro
 import { treeSitterCliUnavailableMessage } from '../services/smart-file-read/tree-sitter-bin-path.js';
 import { resolveWithinWorkspace } from '../services/smart-file-read/workspace-path.js';
 import { readFile } from 'node:fs/promises';
+import { randomUUID } from 'node:crypto';
+import { REVIEW_STACK_CARD_TOOL_SCHEMA, REVIEW_STACK_IMPORT_LIMIT } from '../shared/review-stack.js';
 import { existsSync } from 'node:fs';
 import { marketplaceDirectoryCandidates } from '../shared/known-marketplace-location.js';
 import { dirname, resolve } from 'node:path';
@@ -64,14 +68,15 @@ import {
 } from './mcp-tool-visibility.js';
 import { loadFromFileOnce, readLocalApiToken } from '../shared/hook-settings.js';
 import { teamBrainConnection } from '../shared/teambrain.js';
-import { isWorkStateEnabled } from '../shared/work-state-setting.js';
+import { isWorkStateBatchEnabled, isWorkStateEnabled } from '../shared/work-state-setting.js';
+import { parseWorkStateWriteArgs } from '../shared/work-state-batch.js';
 import { getProjectContext, type ProjectContext } from '../utils/project-name.js';
 import { withCheckoutProjects } from './checkout-search-scope.js';
 import { parseProjectList, projectsQueryValues } from '../shared/project-list.js';
 import { postCorpusRequestOverSse } from './corpus-worker-stream.js';
 import { withWorkerRestartOnRefusedConnection } from './worker-restart.js';
 import { ProgressiveSearchError, progressiveSearchToolError } from '../shared/progressive-search.js';
-import { formatMcpPayload, formatWorkerMcpResponse, formatWorkStateMcpResponse, mcpTextResult, workerFailureText, serverFailureText, type McpTextPurpose } from './mcp-text-format.js';
+import { formatMcpPayload, formatWorkerMcpResponse, formatWorkStateMcpResponse, mcpTextResult, workerFailureText, serverFailureText, type McpTextPurpose, type McpTextResult } from './mcp-text-format.js';
 import { getRequestCwd, runWithCwd } from './request-context.js';
 import { parseHttpArgs, startMcpHttpServer, type CwdResolver, type McpHttpOptions } from './mcp-http.js';
 import { createStdioCwdResolver } from './mcp-project-cwd.js';
@@ -126,13 +131,14 @@ interface WorkerCallOptions {
   query?: Record<string, any>;
   body?: Record<string, any>;
   text?: boolean;
+  idempotencyKey?: string;
   /** Long corpus work: read the worker's SSE heartbeat stream instead of one JSON reply. */
   streamCorpusProgress?: boolean;
 }
 
-type WorkerToolResult = { content: Array<{ type: 'text'; text: string }>; isError?: boolean };
-
 function workerResultPurpose(endpoint: string, writes: boolean): McpTextPurpose {
+  if (endpoint === '/api/work-view/review-stack') return 'review-stack';
+  if (endpoint === '/api/work-view/review-stack/import') return 'review-import';
   if (endpoint === '/api/memory/save') return 'save';
   if (endpoint === '/api/observations/batch') return 'observations';
   if (endpoint === '/api/tool-uses/batch') return 'tool-uses';
@@ -143,7 +149,7 @@ function workerResultPurpose(endpoint: string, writes: boolean): McpTextPurpose 
   return endpoint === '/api/search' ? 'search' : 'context';
 }
 
-async function callWorker(endpoint: string, opts: WorkerCallOptions = {}): Promise<WorkerToolResult> {
+async function callWorker(endpoint: string, opts: WorkerCallOptions = {}): Promise<McpTextResult> {
   logger.debug('SYSTEM', '→ Worker API', undefined, { endpoint });
 
   try {
@@ -159,7 +165,7 @@ async function callWorker(endpoint: string, opts: WorkerCallOptions = {}): Promi
   }
 }
 
-async function requestWorker(endpoint: string, opts: WorkerCallOptions): Promise<WorkerToolResult> {
+async function requestWorker(endpoint: string, opts: WorkerCallOptions): Promise<McpTextResult> {
   if (opts.streamCorpusProgress && opts.body) {
     const corpusResult = await postCorpusRequestOverSse(endpoint, opts.body);
     logger.debug('SYSTEM', '← Worker API success', undefined, { endpoint });
@@ -170,7 +176,7 @@ async function requestWorker(endpoint: string, opts: WorkerCallOptions): Promise
   if (opts.body) {
     response = await workerHttpRequest(endpoint, {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(opts.idempotencyKey ? { 'Idempotency-Key': opts.idempotencyKey } : {}) },
       body: JSON.stringify(opts.body)
     });
   } else {
@@ -523,6 +529,101 @@ interface McpToolDefinition {
   handler: (args: any) => any;
 }
 
+/**
+ * The two advertised forms of work_state_write, built from one shared base.
+ * The host's argument validator does not handle `anyOf`, so the `fields`/`items`
+ * alternative is carried by the enabled handler, not by a union in the schema.
+ */
+type BatchEnabled = 'false' | 'true';
+
+async function workStateWriteOnce(args: any): Promise<McpTextResult> {
+  return callWorker('/api/work-state/entries', {
+    body: { cwd: getRequestCwd(), list: args?.list, fields: args?.fields },
+    text: true,
+  });
+}
+
+async function workStateWriteGrouped(args: any): Promise<McpTextResult> {
+  const parsed = parseWorkStateWriteArgs(args);
+  if (parsed.kind === 'error') return mcpTextResult(parsed.message, true);
+
+  const entries = parsed.kind === 'single' ? [parsed.fields] : parsed.items;
+  let result: McpTextResult = mcpTextResult('');
+  for (const [index, fields] of entries.entries()) {
+    result = await callWorker('/api/work-state/entries', {
+      body: { cwd: getRequestCwd(), list: parsed.list, fields },
+      text: true,
+    });
+    if (!result.isError) continue;
+    // No retry and no rollback. A failed reply proves only that earlier entries
+    // got successful replies; this item's outcome stays unknown either way.
+    const progress = index === 0
+      ? 'No entries were confirmed saved by this call.'
+      : `${index} earlier ${index === 1 ? 'entry was' : 'entries were'} confirmed saved; grouped writes are not transactional and are not retried.`;
+    const workerText = result.content.map(block => block.text).join('\n').trim();
+    const guidance = 'The outcome of this item is unknown: read the list before retrying.';
+    return mcpTextResult(
+      `Work-state write failed at item ${index + 1}/${entries.length}. ${progress} ${guidance}\n${workerText}`,
+      true,
+    );
+  }
+  return result;
+}
+
+const WORK_STATE_WRITE_FORMS: Record<BatchEnabled, McpToolDefinition> = (() => {
+  const base = {
+    name: 'work_state_write',
+    description: 'Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. State on the list itself: any other fields (the latest value of each key wins; null clears a key; "status": "done" closes the list). Returns what is still open in the list. Params: list (required), fields (required).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        list: { type: 'string', description: 'The to-do list or tracked thing this entry belongs to, e.g. "release" or "auth-refactor"' },
+        fields: {
+          type: 'object',
+          description: 'Keys to set. Include "task" to update a to-do item. Values are strings, numbers, booleans, or null to clear a key.',
+          additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+        },
+      },
+      required: ['list', 'fields'],
+      additionalProperties: false,
+    },
+  };
+  return {
+    false: {
+      ...base,
+      // Models often pass an array of tasks; the single form says plainly it takes one entry.
+      description: base.description.replace(
+        'Each call appends one entry to a list.',
+        'Each call appends exactly one entry to a list — one call per entry, not a batch of tasks. fields is an object of scalar values, not an array of tasks.',
+      ),
+      handler: workStateWriteOnce,
+    },
+    true: {
+      ...base,
+      description: `${base.description.replace('fields (required).', 'plus exactly one of fields or items.')} Call once per entry, or pass \`items\` to append several entries in one call. \`fields\` is an object of scalar keys, not an array. Supply exactly one of \`fields\` or \`items\`.`,
+      inputSchema: {
+        ...base.inputSchema,
+        properties: {
+          ...base.inputSchema.properties,
+          items: {
+            type: 'array',
+            minItems: 1,
+            maxItems: 25,
+            items: {
+              type: 'object',
+              description: 'One entry: an object of scalar keys, e.g. {"task":"a","status":"todo"}.',
+              additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
+            },
+            description: 'Append up to 25 entries in one call, in order. Validation is complete before the first write; a later worker failure leaves earlier entries saved.',
+          },
+        },
+        required: ['list'],
+      },
+      handler: workStateWriteGrouped,
+    },
+  };
+})();
+
 const tools: McpToolDefinition[] = [
   {
     name: 'dumb_search',
@@ -551,7 +652,7 @@ const tools: McpToolDefinition[] = [
           method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
         }), startWorkerAfterRefusedConnection);
         if (!response.ok) throw new Error(`Worker API error (${response.status})`);
-        const result = await response.json() as WorkerToolResult;
+        const result = await response.json() as McpTextResult;
         return {
           content: result.content.filter(item => item.type === 'text' && typeof item.text === 'string').map(item => ({ type: 'text' as const, text: item.text })),
           ...(result.isError ? { isError: true } : {}),
@@ -570,7 +671,7 @@ const tools: McpToolDefinition[] = [
       properties: {
         text: { type: 'string', description: 'Durable memory text.' },
         title: { type: 'string', description: 'Concise searchable title.' },
-        project: { type: 'string', description: 'Project receiving the note; defaults to the active checkout.' },
+        project: { type: 'string', description: 'Project name (e.g. repository folder name or org/repo slug), not a filesystem path; defaults to the active checkout.' },
         metadata: { type: 'object', additionalProperties: true, description: 'Optional provenance or source metadata.' },
       },
       required: ['text'],
@@ -759,26 +860,29 @@ Optional Dumb search: \`dumb_search({query, project})\`. Doesn’t reason about 
     }
   },
   {
-    name: 'work_state_write',
-    description: 'Your canonical to-do list and working state for this project, kept across sessions: whatever is still open is shown at the start of every session. Each call appends one entry to a list. To-do item: fields {"task": "<name>", "status": "todo" | "doing" | "done" | "dropped", ...details}. State on the list itself: any other fields (the latest value of each key wins; null clears a key; "status": "done" closes the list). Returns what is still open in the list. Params: list (required), fields (required).',
+    name: 'get_review_stack',
+    description: 'Get the link to Review Stack in My Work and the current card count.',
+    inputSchema: { type: 'object', properties: {}, additionalProperties: false },
+    annotations: { readOnlyHint: true, destructiveHint: false, openWorldHint: false },
+    handler: () => selectRuntime() === 'server'
+      ? mcpTextResult('Use your hosted Claude-Mem MCP connection to open the account’s Review Stack.', true)
+      : callWorker('/api/work-view/review-stack', { query: { summary: '1' } }),
+  },
+  {
+    name: 'import_review_cards',
+    description: 'Add up to 12 source-backed cards to Review Stack in My Work. Use a stable key per asset or variant so retries preserve existing cards and their reviews.',
     inputSchema: {
       type: 'object',
-      properties: {
-        list: { type: 'string', description: 'The to-do list or tracked thing this entry belongs to, e.g. "release" or "auth-refactor"' },
-        fields: {
-          type: 'object',
-          description: 'Keys to set. Include "task" to update a to-do item. Values are strings, numbers, booleans, or null to clear a key.',
-          additionalProperties: { type: ['string', 'number', 'boolean', 'null'] },
-        },
-      },
-      required: ['list', 'fields'],
+      required: ['cards'],
+      properties: { cards: { type: 'array', minItems: 1, maxItems: REVIEW_STACK_IMPORT_LIMIT, items: REVIEW_STACK_CARD_TOOL_SCHEMA } },
       additionalProperties: false,
     },
-    handler: async (args: any) => callWorker('/api/work-state/entries', {
-      body: { cwd: getRequestCwd(), list: args?.list, fields: args?.fields },
-      text: true,
-    }),
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    handler: (args: { cards: unknown[] }) => selectRuntime() === 'server'
+      ? mcpTextResult('Use your hosted Claude-Mem MCP connection to add cards to the account’s Review Stack.', true)
+      : callWorker('/api/work-view/review-stack/import', { body: { cards: args.cards }, idempotencyKey: randomUUID() }),
   },
+  WORK_STATE_WRITE_FORMS.false,
   {
     name: 'work_state_read',
     description: "Read this project's to-do lists and working state written with work_state_write: every open item, or one list, with done and dropped items when includeClosed is true. Params: list, includeClosed.",
@@ -1205,6 +1309,10 @@ function createMcpServer(getCwd?: CwdResolver): Server {
   // Claude Code that already loads this exact text through CLAUDE.md
   // (MY-RULES.md -> RULES-AND-TOOLS.md) gets none here: one copy, not two.
   const workStateRuleIncluded = workStateEnabled();
+  // One settings read, one decision, for both the advertised form and its handler.
+  const workStateWriteForm = WORK_STATE_WRITE_FORMS[
+    isWorkStateBatchEnabled(loadFromFileOnce().CLAUDE_MEM_WORK_STATE_BATCH_ENABLED) ? 'true' : 'false'
+  ];
   const toolInstructions = mcpServerInstructions({
     runtime: selectRuntime(),
     workStateEnabled: workStateRuleIncluded,
@@ -1234,20 +1342,35 @@ function createMcpServer(getCwd?: CwdResolver): Server {
       teamBrainJoined(),
     );
     return {
-      tools: advertisedTools.map(tool => ({
-        name: tool.name,
-        description: tool.description,
-        inputSchema: tool.inputSchema,
-        annotations: tool.annotations
-      }))
+      tools: advertisedTools.map(advertised => {
+        const tool = advertised.name === 'work_state_write' ? workStateWriteForm : advertised;
+        return {
+          name: tool.name,
+          description: tool.description,
+          inputSchema: tool.inputSchema,
+          annotations: tool.annotations
+        };
+      })
     };
   });
 
   server.setRequestHandler(CallToolRequestSchema, async (request, extra) => {
-    const tool = tools.find(t => t.name === request.params.name);
+    const startedAt = Date.now();
+    const toolName = request.params.name;
+    const recordTool = (outcome: 'ok' | 'error') => {
+      void captureCliEvent('mcp_tool_used', {
+        feature: mcpToolFeature(toolName),
+        outcome,
+        duration_ms: Date.now() - startedAt,
+      });
+    };
+    const tool = toolName === 'work_state_write'
+      ? workStateWriteForm
+      : tools.find(t => t.name === toolName);
 
     if (!tool) {
-      throw new Error(`Unknown tool: ${request.params.name}`);
+      recordTool('error');
+      throw new Error(`Unknown tool: ${toolName}`);
     }
 
     if ((WORK_STATE_TOOL_NAMES as readonly string[]).includes(tool.name) && !workStateEnabled()) {
@@ -1256,10 +1379,12 @@ function createMcpServer(getCwd?: CwdResolver): Server {
         isError: true
       };
       spoolWorkStateMcpResult(tool.name, result);
+      recordTool('error');
       return result;
     }
 
     if ((TEAMBRAIN_TOOL_NAMES as readonly string[]).includes(tool.name) && !teamBrainJoined()) {
+      recordTool('error');
       return {
         content: [{
           type: 'text' as const,
@@ -1274,8 +1399,10 @@ function createMcpServer(getCwd?: CwdResolver): Server {
       const cwd = getCwd ? getCwd(extra) : await stdioCwd!.resolve();
       const result = await runWithCwd(cwd, () => tool.handler(args));
       spoolWorkStateMcpResult(tool.name, result);
+      recordTool(result?.isError ? 'error' : 'ok');
       return result;
     } catch (error: unknown) {
+      recordTool('error');
       logger.error('SYSTEM', 'Tool execution failed', { tool: request.params.name }, error instanceof Error ? error : new Error(String(error)));
       const result = {
         content: [{

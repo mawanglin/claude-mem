@@ -7,28 +7,35 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
     <title>My Work · claude-mem</title>
     <!-- Decision G8: vite.config.ts puts the pre-paint theme script (src/lib/theme-pre-paint.ts) here, in dev and in the build. -->
-    <script>(function (choices, followsSystem, dark, key, oldest, version) {
+    <script>(function (choices, followsSystem, dark, themeKey, preferencesKey, oldest, version) {
   var params = new URLSearchParams(location.search)
-  if (params.get('setup') === '1') return
   var choice = params.get('theme')
   if (choices.indexOf(choice) < 0) {
     choice = followsSystem
     try {
-      var saved = JSON.parse(localStorage.getItem(key) || 'null')
-      if (saved && saved.version >= oldest && saved.version <= version && saved.state && choices.indexOf(saved.state.theme) >= 0) choice = saved.state.theme
+      var shared = localStorage.getItem(themeKey)
+      if (choices.indexOf(shared) >= 0) choice = shared
+      else {
+        var saved = JSON.parse(localStorage.getItem(preferencesKey) || 'null')
+        if (saved && saved.version >= oldest && saved.version <= version && saved.state && choices.indexOf(saved.state.theme) >= 0) choice = saved.state.theme
+      }
     } catch (error) {
       console.warn('[my-work] The saved theme could not be read, so the page follows the system theme:', error)
     }
   }
   var resolved = choice === followsSystem ? (matchMedia('(prefers-color-scheme: dark)').matches ? dark : null) : choice
   if (resolved === dark) document.documentElement.classList.add('dark')
-})(["system","light","dark"], "system", "dark", "claude-mem:my-work:preferences", 1, 2)</script>
-    <script type="module" crossorigin src="/work-view/assets/index-B33AyWGz.js"></script>
-    <link rel="modulepreload" crossorigin href="/work-view/assets/next-step-words-qwwcytLK.js">
-    <link rel="modulepreload" crossorigin href="/work-view/assets/ui-message-BRNON-97.js">
-    <link rel="modulepreload" crossorigin href="/work-view/assets/data-goals-D_HP4doK.js">
-    <link rel="modulepreload" crossorigin href="/work-view/assets/textarea-Dk72n3tV.js">
-    <link rel="stylesheet" crossorigin href="/work-view/assets/index-C_hVPzWE.css">
+})(["system","light","dark"], "system", "dark", "claude-mem-theme", "claude-mem:my-work:preferences", 1, 2)</script>
+    <script type="module" crossorigin src="/work-view/assets/index-DFYEP5sy.js"></script>
+    <link rel="modulepreload" crossorigin href="/work-view/assets/parse-sse-frame-DXl4zDFf.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/served-from-DcbYIrpL.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/local-source-DPi8e3PT.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/focus-overview-BX0aO2aw.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/brand-DXUsfJz1.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/chevron-down-CsFfvCXQ.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/data-goals-M40Vf9Yw.js">
+    <link rel="modulepreload" crossorigin href="/work-view/assets/req-B9FNV1ZV.js">
+    <link rel="stylesheet" crossorigin href="/work-view/assets/index-BP5p-dbC.css">
   </head>
   <body>
     <div id="root"></div>

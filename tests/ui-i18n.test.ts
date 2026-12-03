@@ -14,11 +14,19 @@ import { myworkKo } from '../src/ui/i18n/mywork-ko.ts';
 import { setupKo } from '../src/ui/i18n/setup-ko.ts';
 import { settingsKo } from '../src/ui/i18n/settings-ko.ts';
 import { myworkTr } from '../src/ui/i18n/mywork-tr.ts';
+import { viewerPtBr } from '../src/ui/i18n/viewer-pt-BR.ts';
 import { myworkPtBr } from '../src/ui/i18n/mywork-pt-BR.ts';
+import { setupPtBr } from '../src/ui/i18n/setup-pt-BR.ts';
+import { settingsPtBr } from '../src/ui/i18n/settings-pt-BR.ts';
 import { viewerFr } from '../src/ui/i18n/viewer-fr.ts';
 import { myworkFr } from '../src/ui/i18n/mywork-fr.ts';
 import { setupFr } from '../src/ui/i18n/setup-fr.ts';
 import { settingsFr } from '../src/ui/i18n/settings-fr.ts';
+import { viewerRu } from '../src/ui/i18n/viewer-ru.ts';
+import { myworkRu } from '../src/ui/i18n/mywork-ru.ts';
+import { setupRu } from '../src/ui/i18n/setup-ru.ts';
+import { settingsRu } from '../src/ui/i18n/settings-ru.ts';
+import { MEMORY_PLACE, MY_WORK_PLACES } from '../src/ui/app-places.ts';
 
 const UI_ROOT = fileURLToPath(new URL('../src/ui/', import.meta.url));
 
@@ -93,6 +101,8 @@ describe('UI language catalogs', () => {
     assert.equal(parseLocale('tr'), 'tr');
     assert.equal(parseLocale('pt-BR'), 'pt-BR');
     assert.equal(LOCALE_NAMES['pt-BR'], 'Português (Brasil)');
+    assert.equal(parseLocale('ru'), 'ru');
+    assert.equal(LOCALE_NAMES.ru, 'Русский');
     assert.equal(parseLocale('toString'), 'en');
   });
 
@@ -105,7 +115,8 @@ describe('UI language catalogs', () => {
     viewerZh, myworkZh, setupZh, settingsZh,
     viewerKo, myworkKo, setupKo, settingsKo, myworkTr,
     viewerFr, myworkFr, setupFr, settingsFr,
-    myworkPtBr,
+    viewerPtBr, myworkPtBr, setupPtBr, settingsPtBr,
+    viewerRu, myworkRu, setupRu, settingsRu,
   })) {
     it(`${name} has nonempty translations and preserves interpolation placeholders`, () => {
       assert.ok(Object.keys(catalog).length > 0);
@@ -121,26 +132,40 @@ describe('UI language catalogs', () => {
   for (const [name, localized, chinese] of [
     ['viewerKo', viewerKo, viewerZh], ['myworkKo', myworkKo, myworkZh], ['setupKo', setupKo, setupZh], ['settingsKo', settingsKo, settingsZh],
     ['viewerFr', viewerFr, viewerZh], ['myworkFr', myworkFr, myworkZh], ['setupFr', setupFr, setupZh], ['settingsFr', settingsFr, settingsZh],
-    ['myworkPtBr', myworkPtBr, myworkZh],
+    ['viewerPtBr', viewerPtBr, viewerZh], ['myworkPtBr', myworkPtBr, myworkZh], ['setupPtBr', setupPtBr, setupZh], ['settingsPtBr', settingsPtBr, settingsZh],
+    ['viewerRu', viewerRu, viewerZh], ['myworkRu', myworkRu, myworkZh], ['setupRu', setupRu, setupZh], ['settingsRu', settingsRu, settingsZh],
   ] as const) {
     it(`${name} translates exactly the strings its Chinese catalog does`, () => {
       assert.deepEqual(Object.keys(localized).sort(), Object.keys(chinese).sort());
     });
   }
 
-  it('the Turkish My Work catalog covers the same strings as the Chinese catalog', () => {
-    assert.deepEqual(Object.keys(myworkTr).sort(), Object.keys(myworkZh).sort());
+  it('the Turkish My Work catalog covers the same strings as the Chinese catalog, plus the viewer words it alone serves', () => {
+    // Turkish has only My Work's catalog (src/ui/i18n/core.ts), which the viewer reads too: it keeps the viewer's words My
+    // Work no longer uses (design pass Phase 8 removed My Work's last "Open"; SessionCardMenu still shows it).
+    const viewerOnly = ['Open'];
+    for (const words of viewerOnly) assert.ok(words in viewerZh && !(words in myworkZh), words);
+    assert.deepEqual(Object.keys(myworkTr).filter((words) => !viewerOnly.includes(words)).sort(), Object.keys(myworkZh).sort());
   });
 
   it('every literal t() call has a catalog entry', () => {
     assert.deepEqual(wordsMissingFrom({ ...viewerZh, ...myworkZh, ...setupZh, ...settingsZh }, ['viewer', 'my-work/src']), []);
   });
 
-  // Setup's own screens only: My Work's pages still have such calls without entries (their track's to fix).
-  it('every word a setup t() call picks with a ternary has a catalog entry', () => {
+  // The bar shows each place's words through t() from one list (src/ui/app-places.ts), which this check's literal
+  // search cannot see: every My Work catalog, Turkish included, has them.
+  it('every place in the bar has its words in every My Work catalog', () => {
+    const words = [...MY_WORK_PLACES.flatMap(place => [place.label, place.shortLabel]), MEMORY_PLACE.label];
+    for (const [name, catalog] of Object.entries({ myworkZh, myworkKo, myworkFr, myworkPtBr, myworkRu, myworkTr })) {
+      assert.deepEqual(words.filter(word => !(word in catalog)), [], name);
+    }
+  });
+
+  // Setup's own screens and the memory viewer: My Work's pages still have such calls without entries (their track's to fix).
+  it('every word a setup or viewer t() call picks with a ternary has a catalog entry', () => {
     const catalog = { ...viewerZh, ...myworkZh, ...setupZh, ...settingsZh };
-    assert.deepEqual(conditionalTranslationKeys(join(UI_ROOT, 'my-work/src/setup')).filter(({ key }) => !(key in catalog))
-      .map(({ path, key }) => `${path}: ${key}`), []);
+    assert.deepEqual(['my-work/src/setup', 'viewer'].flatMap(folder => conditionalTranslationKeys(join(UI_ROOT, folder)))
+      .filter(({ key }) => !(key in catalog)).map(({ path, key }) => `${path}: ${key}`), []);
   });
 
   // Turkish reads the My Work catalog alone (core.ts), so words that only the setup or viewer catalogs carry, such as
@@ -154,6 +179,8 @@ describe('UI language catalogs', () => {
     [viewerZh, myworkZh, setupZh, settingsZh],
     [viewerKo, myworkKo, setupKo, settingsKo],
     [viewerFr, myworkFr, setupFr, settingsFr],
+    [viewerPtBr, myworkPtBr, setupPtBr, settingsPtBr],
+    [viewerRu, myworkRu, setupRu, settingsRu],
   ]) {
     it('shared English phrases have the same translation across catalogs', () => {
       const seen = new Map<string, string>();

@@ -4,7 +4,9 @@ import type { Server } from 'node:http';
 import * as fs from 'node:fs';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { Database } from 'bun:sqlite';
 import { logger } from '../../../../src/utils/logger.js';
+import { SessionStore } from '../../../../src/services/sqlite/SessionStore.js';
 import { defaultAutoRefresh, WorkViewRoutes } from '../../../../src/services/worker/http/routes/WorkViewRoutes.js';
 import { SetupScan } from '../../../../src/services/prompt-import/setup-scan.js';
 import { SETUP_DSH_PROFILE_MAX_CHARACTERS, SETUP_INSTALL_NOTE_MAX_CHARACTERS, type SetupInstallCatalog } from '../../../../src/shared/setup-install.js';
@@ -22,10 +24,11 @@ let server: Server;
 let routes: WorkViewRoutes;
 let origin: string;
 
-async function start(autoRefresh: unknown = null, resumeSetup: () => Promise<void> = async () => {}, setupScan: SetupScan | null = null) {
+async function start(autoRefresh: unknown = null, resumeSetup: () => Promise<void> = async () => {}, setupScan: SetupScan | null = null,
+  databasePath = join(FIXTURE_HOME, 'no-work-state.db'), ledgerDir: string | null = null) {
   routes = new WorkViewRoutes({
-    databasePath: join(FIXTURE_HOME, 'no-work-state.db'), reviewPath: ':memory:', pollIntervalMs: 20,
-    humanCopy: null, ledgerDir: null, setupScan, setupStatePath: statePath, settingsPath, autoRefresh: autoRefresh as never, resumeSetup,
+    databasePath, reviewPath: ':memory:', pollIntervalMs: 20,
+    humanCopy: null, ledgerDir, setupScan, setupStatePath: statePath, settingsPath, autoRefresh: autoRefresh as never, resumeSetup,
   });
   const app = express();
   app.use(express.json());
@@ -144,6 +147,65 @@ describe('setup state endpoints', () => {
     expect(onDisk().email).toBeUndefined();
     expect(onDisk().note).toBeUndefined();
     for (const body of [await served(), ...frames]) expect(body).not.toContain(signup.email);
+  });
+
+  it('stores the waiting checkout\'s device code, serves it only to the setup page\'s own origin, and clears it when the checkout ends', async () => {
+    await start();
+    const frames: string[] = [];
+    (routes as unknown as { broadcast: (event: string, value: unknown) => void }).broadcast = (event, value) => {
+      if (event === 'setup-state') frames.push(JSON.stringify(value));
+    };
+    const deviceCode = { userCode: 'K7QM-4XPT', expiresAt: '2026-11-26T12:30:00.000Z' };
+    const waiting = (body: Record<string, unknown> = {}) => post('/api/setup/installer', { stage: 'go-awaiting-checkout', checkout: 'waiting', ...body });
+    const read = (headers: Record<string, string> = {}) => fetch(`${origin}/api/setup/checkout/device-code`, { headers });
+    const onDisk = () => JSON.parse(readFileSync(statePath, 'utf8')).checkout;
+    await post('/api/setup/choice', { branch: 'go', memoryBilling: 'existing' });
+    await post('/api/setup/installer', { stage: 'go-awaiting-checkout' });
+
+    // Only cmem.ai's shape: XXXX-XXXX from its alphabet (no I, L, O, U, 0 or 1), upper case, nothing more.
+    for (const userCode of ['k7qm-4xpt', 'K7QM4XPT', 'K7QM-4XPI', 'K7QM-4XP0', 'K7QM-4XPU', 'K7QM-4XPTT', ' K7QM-4XPT', '']) {
+      expect((await waiting({ deviceCode: { ...deviceCode, userCode } })).status).toBe(400);
+    }
+    expect((await waiting({ deviceCode: { ...deviceCode, expiresAt: 'in 30 minutes' } })).status).toBe(400);
+    expect((await waiting({ deviceCode: { ...deviceCode, checkoutUrl: 'https://cmem.ai/api/pro/trial/claim' } })).status).toBe(400);
+    // A code belongs to a waiting checkout only.
+    expect((await post('/api/setup/installer', { stage: 'go-awaiting-checkout', checkout: 'paid', deviceCode })).status).toBe(400);
+    expect((await post('/api/setup/installer', { stage: 'go-awaiting-checkout', deviceCode })).status).toBe(400);
+    expect((await read()).status).toBe(404);
+
+    expect((await waiting({ deviceCode })).status).toBe(200);
+    expect(onDisk().deviceCode).toEqual(deviceCode);
+    const served = await state();
+    expect(served.checkout).toMatchObject({ state: 'waiting', deviceCodeWaiting: true });
+    // The served state and every event frame say only that a code waits: any localhost page can read those.
+    for (const body of [JSON.stringify(served), ...frames]) expect(body).not.toContain(deviceCode.userCode);
+    expect(await (await read()).json()).toEqual(deviceCode);
+    expect((await read({ Origin: origin })).status).toBe(200);
+    for (const headers of [{ Origin: 'http://127.0.0.1:1' }, { Origin: 'https://evil.example' }, { 'Sec-Fetch-Site': 'cross-site' }, { 'X-Forwarded-For': '203.0.113.9' }]) {
+      expect((await read(headers)).status).toBe(403);
+    }
+    expect(await (await read({ Origin: 'https://evil.example' })).json()).toEqual({ error: 'The device code is available only from the local setup page.' });
+
+    // A waiting report without a code (a new run, before it knows its pairing) shows none.
+    expect((await waiting()).status).toBe(200);
+    expect((await state()).checkout.deviceCodeWaiting).toBeUndefined();
+    expect((await read()).status).toBe(404);
+    await waiting({ deviceCode: { userCode: 'CCCC-DDDD', expiresAt: null } });
+    expect(await (await read()).json()).toEqual({ userCode: 'CCCC-DDDD', expiresAt: null });
+
+    // The page's next ask (requested), failed and paid each end the code.
+    expect((await post('/api/setup/checkout', {})).status).toBe(200);
+    expect((await read()).status).toBe(404);
+    await waiting({ deviceCode });
+    await post('/api/setup/installer', { stage: 'go-awaiting-checkout', checkout: 'failed', error: 'Checkout did not finish.' });
+    expect(onDisk().deviceCode).toBeUndefined();
+    expect((await read()).status).toBe(404);
+    await waiting({ deviceCode });
+    await post('/api/setup/installer', { stage: 'go-awaiting-checkout', checkout: 'paid' });
+    expect(onDisk()).toMatchObject({ state: 'paid' });
+    expect(onDisk().deviceCode).toBeUndefined();
+    expect((await state()).checkout.deviceCodeWaiting).toBeUndefined();
+    expect((await read()).status).toBe(404);
   });
 
   it('takes a DeepSeek Harness profile up to the one limit the setup page uses too', async () => {
@@ -270,7 +332,7 @@ describe('setup state endpoints', () => {
 
   it('start pending on a machine that never finished setup, with nothing pre-selected', async () => {
     await start();
-    expect(await state()).toEqual({ status: 'pending', choice: null, installer: null, checkout: null, tools: null, completedAt: null, alreadyPro: false, history: { projects: 0, sessions: 0, observations: 0 }, historyImport: null, backgroundWorkRunning: [] });
+    expect(await state()).toEqual({ status: 'pending', choice: null, installer: null, checkout: null, tools: null, completedAt: null, alreadyPro: false, hostedObserver: false, history: { projects: 0, sessions: 0, observations: 0 }, memorySynced: false, historyImport: null, backgroundWorkRunning: [] });
     expect(existsSync(statePath)).toBe(false);
   });
 
@@ -408,6 +470,16 @@ describe('setup state endpoints', () => {
     } }));
     await start();
     expect((await state()).alreadyPro).toBe(true);
+    // Cloud Sync alone is not hosted memory writing: Work View may still offer that.
+    expect((await state()).hostedObserver).toBe(false);
+  });
+
+  it('report an observer that already writes memories on cmem.ai, so Work View does not offer hosted writing again', async () => {
+    writeFileSync(settingsPath, JSON.stringify({ env: {
+      CLAUDE_MEM_PROVIDER: 'openrouter', CLAUDE_MEM_OPENROUTER_API_KEY: 'cm_pro_fixture', CLAUDE_MEM_OPENROUTER_BASE_URL: 'https://cmem.ai/api/inference/v1',
+    } }));
+    await start();
+    expect(await state()).toMatchObject({ alreadyPro: true, hostedObserver: true });
   });
 
   it('accept only well-formed choices from the viewer page', async () => {
@@ -439,6 +511,17 @@ describe('setup state endpoints', () => {
     expect((await post('/api/setup/complete', {})).status).toBe(200);
   });
 
+  it('retains explicit Work View sharing on a new standalone choice and locks it with the selected plan', async () => {
+    await start();
+    expect((await post('/api/setup/choice', { branch: 'home', memoryBilling: 'existing', shareWorkView: true })).status).toBe(400);
+    expect((await post('/api/setup/choice', { branch: 'go', memoryBilling: 'hosted', shareWorkView: true })).status).toBe(400);
+    const plan = { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_monthly', openCheckout: true };
+    const selected = await post('/api/setup/choice', { ...plan, shareWorkView: true });
+    expect(selected.status).toBe(200);
+    expect((await selected.json()).choice.shareWorkView).toBe(true);
+    expect((await post('/api/setup/choice', plan)).status).toBe(409);
+  });
+
   it('saves a direct checkout once, before the terminal is ready, and keeps its selected interval', async () => {
     await start();
     const annual = { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_annual', openCheckout: true };
@@ -456,26 +539,20 @@ describe('setup state endpoints', () => {
     expect((await state()).checkout.requests).toBe(1);
   });
 
-  it('preserves the original token summary with the Cloud choice across worker restarts', async () => {
+  it('saves the Cloud choice without the scan\'s usage or prompts', async () => {
     const scan = new SetupScan({ getStore: () => { throw new Error('A saved choice must not start a scan'); } });
     const idle = scan.state();
-    const scanState = spyOn(scan, 'state').mockReturnValue({
+    spyOn(scan, 'state').mockReturnValue({
       ...idle, done: true, phase: 'done',
       recentPrompts: [{ agent: 'codex', at: '2026-11-23T18:00:00Z', text: 'Original private prompt' }],
       usage: { agents: [], windowDays: 30, windowStart: '2026-10-24', totalTokens: 12345, observations: 0, coverage: 'partial', persona: null, efficiencyPercent: null },
     });
     await start(null, undefined, scan);
-    const summary = { coverage: 'partial', periodLabel: 'Usage history is incomplete.', tokens: 12345, persona: null, efficiencyPercent: null };
     const plan = { branch: 'go', memoryBilling: 'existing', cloudSyncOffer: 'cloud_sync_monthly', openCheckout: true };
-    expect((await (await post('/api/setup/choice', plan)).json()).choice.usage).toEqual(summary);
+    const saved = (await (await post('/api/setup/choice', plan)).json()).choice;
+    expect(Object.keys(saved).sort()).toEqual(['branch', 'chosenAt', 'cloudSyncOffer', 'memoryBilling']);
     expect(readFileSync(statePath, 'utf8')).not.toContain('Original private prompt');
-    scanState.mockReturnValue(idle);
-    await stop();
-    await start();
-    expect((await state()).choice.usage).toEqual(summary);
-    expect((await (await post('/api/setup/choice', plan)).json()).choice.usage).toEqual(summary);
-    await post('/api/setup/installer', { stage: 'waiting-for-choice' });
-    expect((await (await post('/api/setup/choice', plan)).json()).choice.usage).toBeUndefined();
+    expect(readFileSync(statePath, 'utf8')).not.toContain('12345');
   });
 
   it('keeps a saved hosted choice as the legacy bundle, without silently adding a Cloud offer', async () => {
@@ -553,5 +630,69 @@ describe('setup state endpoints', () => {
   it('import history only on On The Go, and only with a history import on the worker', async () => {
     await start();
     expect((await post('/api/setup/import', {})).status).toBe(503);
+  });
+});
+
+describe('the first synced memory in the setup state', () => {
+  // The columns the setup view reads (readHistoryCounts, ownMemorySynced) and the v47 launch ledger, as SessionStore
+  // creates them; SessionStore itself is not loaded here.
+  function memoryDatabase(): string {
+    const path = join(dir, `memory-${Date.now()}-${Math.random().toString(36).slice(2)}.db`);
+    const db = new Database(path);
+    for (const table of ['observations', 'session_summaries']) {
+      db.run(`CREATE TABLE ${table} (id INTEGER PRIMARY KEY AUTOINCREMENT, project TEXT, memory_session_id TEXT,
+        synced_at INTEGER, origin_device_id TEXT, sync_rev TEXT NOT NULL DEFAULT '1')`);
+    }
+    db.run('CREATE TABLE sync_launch_exclusions (kind TEXT NOT NULL, origin_local_id TEXT NOT NULL, through_rev TEXT NOT NULL, PRIMARY KEY (kind, origin_local_id))');
+    // The pre-launch corpus: stamped by v47 without a hub acknowledgement, and recorded in the ledger.
+    db.run("INSERT INTO observations (project, memory_session_id, synced_at) VALUES ('p', 'm', 1790000000000)");
+    db.run("INSERT INTO sync_launch_exclusions (kind, origin_local_id, through_rev) VALUES ('observation', '1', '1')");
+    db.close();
+    return path;
+  }
+
+  it('reports a hub acknowledgement from the database, so it survives a worker restart', async () => {
+    const path = memoryDatabase();
+    await start(null, undefined, null, path);
+    expect((await state()).memorySynced).toBe(false);
+    const db = new Database(path);
+    db.run("INSERT INTO observations (project, memory_session_id, synced_at) VALUES ('p', 'm', 1790000060000)");
+    db.close();
+    expect(await state()).toMatchObject({ memorySynced: true, history: { observations: 2 } });
+    // A new worker has no in-memory acknowledgement counts; the database still says so.
+    await stop();
+    await start(null, undefined, null, path);
+    expect((await state()).memorySynced).toBe(true);
+  });
+});
+
+describe("the funnel's work list", () => {
+  it('drops a conversation key it cannot read instead of failing the whole snapshot', async () => {
+    const ledgerDir = mkdtempSync(join(scratchRoot, 'setup-work-keys-'));
+    const databasePath = join(ledgerDir, 'work.db');
+    const store = new SessionStore(databasePath);
+    store.db.prepare('INSERT INTO sdk_sessions (content_session_id, project, platform_source, started_at, started_at_epoch) VALUES (?,?,?,?,?)')
+      .run('sess-1', 'home', 'claude-code', '2026-01-01T00:00:00.000Z', 1_780_000_000_000);
+    const sessionDbId = (store.db.query('SELECT id FROM sdk_sessions').get() as { id: number }).id;
+    store.db.prepare('INSERT INTO user_prompts (session_db_id, content_session_id, prompt_number, prompt_text, created_at, created_at_epoch) VALUES (?,?,?,?,?,?)')
+      .run(sessionDbId, 'sess-1', 1, 'ask', '2026-01-01T00:01:00.000Z', 1_780_000_060_000);
+    store.close();
+    // The groups file is read as JSON with no shape check, and a shared member
+    // arrives from another device, so a key that is not a conversation key can
+    // reach the funnel. It names no conversation; the rest of the list is kept.
+    const key = JSON.stringify(['conversation', 'claude-code', 'sess-1']);
+    writeFileSync(join(ledgerDir, 'request-groups.json'), JSON.stringify({
+      version: 1, updatedAt: null, ignored: {},
+      conversations: { [key]: 'g_000000000001', 'not a conversation key': 'g_000000000001' },
+      groups: { g_000000000001: { title: 'Ship the funnel', anchor: key } },
+    }));
+    await start(null, undefined, null, databasePath, ledgerDir);
+    const response = await fetch(`${origin}/api/work-view`);
+    expect(response.status).toBe(200);
+    expect((await response.json()).setup.work).toEqual([{
+      groupId: 'g_000000000001', title: 'Ship the funnel', platform: 'claude-code',
+      lastActiveAt: new Date(1_780_000_060_000).toISOString(), progressPercent: null,
+    }]);
+    rmSync(ledgerDir, { recursive: true, force: true });
   });
 });

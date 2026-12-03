@@ -5,6 +5,7 @@ import {
   SearchResults,
   StrategySearchResult,
   SEARCH_CONSTANTS,
+  acceptsSemanticDistance,
   isCategoryRequested,
   buildCategoryWhereFilter,
   ChromaMetadata,
@@ -31,7 +32,8 @@ export class ChromaSearchStrategy {
      * Chroma matches (CLAUDE_MEM_SEARCH_RECENCY_DAYS). 0 disables it; an
      * explicit `dateRange` on a request always wins over it.
      */
-    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS
+    private defaultRecencyWindowMs: number = SEARCH_CONSTANTS.RECENCY_WINDOW_MS,
+    private maxDistance: number = Infinity
   ) {}
 
   private emptyResult(strategy: 'chroma'): StrategySearchResult {
@@ -56,7 +58,8 @@ export class ChromaSearchStrategy {
       platformSource,
       dateRange,
       orderBy = 'date_desc',
-      ignoreDefaultRecencyWindow = false
+      ignoreDefaultRecencyWindow = false,
+      keepCandidateWindow = false
     } = options;
 
     if (!query) {
@@ -78,7 +81,7 @@ export class ChromaSearchStrategy {
       searchObservations, searchSessions, searchPrompts,
       obsType, concepts, files, orderBy, limit, offset, project,
       projects: readKeys.length > 0 ? readKeys : undefined,
-      platformSource, dateRange, ignoreDefaultRecencyWindow
+      platformSource, dateRange, ignoreDefaultRecencyWindow, keepCandidateWindow
     });
   }
 
@@ -100,6 +103,7 @@ export class ChromaSearchStrategy {
       platformSource?: string;
       dateRange?: DateRange;
       ignoreDefaultRecencyWindow: boolean;
+      keepCandidateWindow: boolean;
     }
   ): Promise<StrategySearchResult> {
     const offset = Number(options.offset);
@@ -158,11 +162,12 @@ export class ChromaSearchStrategy {
       candidateLimit = Math.min(candidateLimit * 2, maxCandidates);
     }
 
+    const end = options.keepCandidateWindow ? undefined : offset + limit;
     return {
       results: {
-        observations: results.observations.slice(offset, offset + limit),
-        sessions: results.sessions.slice(offset, offset + limit),
-        prompts: results.prompts.slice(offset, offset + limit),
+        observations: results.observations.slice(offset, end),
+        sessions: results.sessions.slice(offset, end),
+        prompts: results.prompts.slice(offset, end),
       },
       usedChroma: true,
       strategy: 'chroma',
@@ -243,7 +248,7 @@ export class ChromaSearchStrategy {
   }
 
   private categorizeByDocType(
-    chromaResults: { ids: number[]; metadatas: ChromaMetadata[] },
+    chromaResults: { ids: number[]; distances: number[]; metadatas: ChromaMetadata[] },
     options: {
       searchObservations: boolean;
       searchSessions: boolean;
@@ -258,6 +263,7 @@ export class ChromaSearchStrategy {
     // aligned arrays. IDs are table-local: an observation and a prompt can
     // both be id 1, so keying metadata by the numeric id loses one category.
     for (const [index, id] of chromaResults.ids.entries()) {
+      if (!acceptsSemanticDistance(chromaResults.distances?.[index], this.maxDistance)) continue;
       const docType = chromaResults.metadatas[index]?.doc_type;
       if (docType === 'observation' && options.searchObservations) {
         obsIds.push(id);

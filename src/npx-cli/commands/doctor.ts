@@ -16,6 +16,7 @@ import { IS_WINDOWS, installedPluginsPath, marketplaceDirectory, readPluginVersi
 import { getWorkerBaseUrl, resolvePluginRoot, withWorkerAuth, type PluginRootResolution } from '../../shared/worker-utils.js';
 import {
   AUTO_UPDATE_OFF_DECISIONS,
+  AUTO_UPDATE_SUPERVISOR_NEVER_STARTED_STAGE,
   AutoUpdateCheckError,
   claudeCodeBackgroundUpdateSetting,
   describeAutoUpdateDecision,
@@ -27,6 +28,7 @@ import {
 import { readClaudeMemInstallShape, type ClaudeMemInstallShape } from '../../services/auto-update/auto-update-install-shape.js';
 import {
   autoUpdateBrokenInstall,
+  autoUpdateFixCommand,
   autoUpdateFixInstruction,
   autoUpdateStatePath,
   describeAutoUpdateBrokenInstall,
@@ -41,12 +43,14 @@ import {
 } from '../../services/auto-update/auto-update-state.js';
 import { productionAutoUpdateSwitchReaders } from '../../services/auto-update/auto-update-switch-readers.js';
 import { InvalidWorkerUrlError } from '../../shared/worker-url.js';
+import { InvalidWorkerPortError } from '../../shared/install-port.js';
 import { DEPENDENCY_STATUS_LABELS, dependencyStatusLabels } from '../../shared/dependency-health.js';
 import { getBunVersion, getUvVersion, isInstallCurrent } from '../install/setup-runtime.js';
 import { findCodexExecutablePath, isCodexOnPath } from '../install/tool-path.js';
 import { getCredential } from '../../shared/EnvManager.js';
 import { buildKeyPool } from '../../shared/api-key-pool.js';
-import { resolveOpenAICompatPreset } from '../../shared/openai-compat-presets.js';
+import { resolveOpenAICompatPreset, resolvePresetDefaultModel } from '../../shared/openai-compat-presets.js';
+import { diagnoseHostModel, HOST_MODEL_STATUS_WORDS } from '../../shared/openai-compat-host-diagnosis.js';
 import { findLegacyClaudeMemAlias, type LegacyClaudeMemAliasFile } from './uninstall.js';
 import { treeSitterCliBinaryPath } from '../../services/smart-file-read/tree-sitter-cli-provision.js';
 import { checkTreeSitterCliLoadable, resolveTreeSitterBinPathFor, TREE_SITTER_CLI_PATH_WORKAROUND } from '../../services/smart-file-read/tree-sitter-bin-path.js';
@@ -55,7 +59,8 @@ import { paths } from '../../shared/paths.js';
 import { findOrphanedChromaRoots, readProcessTablePosix } from '../../supervisor/orphan-chroma-sweep.js';
 import { isPidAlive } from '../../supervisor/process-registry.js';
 import { USER_SETTINGS_PATH } from '../../shared/paths.js';
-import { SettingsDefaultsManager } from '../../shared/SettingsDefaultsManager.js';
+import { CANONICAL_CLOUD_SYNC_HUB_URL, SettingsDefaultsManager, type SettingsDefaults } from '../../shared/SettingsDefaultsManager.js';
+import { checkCloudSyncHubUrl, isCloudSyncConfigured } from '../../shared/cloud-sync-hub-url.js';
 import { SNAPSHOT_FILE_PATTERN } from '../../services/backup/snapshot-files.js';
 import { checkWindowsGitBash } from '../utils/windows-git-bash-preflight.js';
 import {
@@ -67,6 +72,7 @@ import {
   currentLauncherHostEnvironment,
   findExecutableOnPath,
   launcherFileEmbedsBundle,
+  pathEntryDirectory,
   probeLauncherVersion,
   resolveLauncherBinaryPath,
   verifyLauncherSignature,
@@ -506,7 +512,7 @@ function pathWithoutRunningCli(pathValue: string, platform: NodeJS.Platform, run
   if (!runningCli || !runningCli.includes(`${platformPath.sep}_npx${platformPath.sep}`)) return pathValue;
   return pathValue
     .split(platformPath.delimiter)
-    .filter(directory => !directoryRunsCli(directory.trim(), platform, runningCli))
+    .filter(pathEntry => !directoryRunsCli(pathEntryDirectory(pathEntry), platform, runningCli))
     .join(platformPath.delimiter);
 }
 
@@ -784,8 +790,9 @@ export function autoUpdateDoctorSources(pluginRoot: PluginRootResolution | null)
  *    check's own gates 1 and 2, only while the worker has recorded none, and
  *    says so;
  *  - the installed version, the promoted version last seen, the last check;
- *  - the last attempt, with its stage, and whether a worker has since shown
- *    the install works; an attempt in flight;
+ *  - the last attempt and its stage, an optional manual retry for the current
+ *    promotion, and whether a worker has since shown the install works;
+ *    an attempt in flight;
  *  - Claude Code's own background update of claude-mem's marketplace as
  *    Claude Code reads it now, and what claude-mem last did with it;
  *  - with no state file, that no check has run here yet.
@@ -831,7 +838,19 @@ export function autoUpdateCheck(sources: AutoUpdateDoctorSources): CheckResult {
     if (state.inFlightAttempt !== null) lines.push(describeAttemptInFlight(state.inFlightAttempt, sources));
   }
   lines.push(describeClaudeCodeBackgroundUpdate(state, sources));
-  if (broken !== null) lines.push(autoUpdateFixInstruction(broken.fix, targetVersionOf(broken)));
+  const lastAttempt = state?.lastAttemptOutcome;
+  if (broken !== null) {
+    lines.push(autoUpdateFixInstruction(broken.fix, targetVersionOf(broken)));
+  } else if (
+    state?.inFlightAttempt === null &&
+    lastAttempt?.result === 'failed' &&
+    lastAttempt.failureStage === AUTO_UPDATE_SUPERVISOR_NEVER_STARTED_STAGE &&
+    lastAttempt.previousVersion === sources.installedVersion &&
+    lastAttempt.targetVersion === state.lastSeenPromotedVersion
+  ) {
+    const command = lastAttempt.fixCommand ?? autoUpdateFixCommand(lastAttempt.targetVersion);
+    lines.push(`To retry the update manually, run \`${command}\`.`);
+  }
 
   return { name, status: warnings.length > 0 ? 'warn' : 'ok', detail: lines.join('\n'), required: false };
 }
@@ -976,6 +995,10 @@ export interface OpenAICompatCheckStatus {
   hasModel: boolean;
   hasKey: boolean;
   requiresKey: boolean;
+  /** The operator chose `none`; the provider stays selected but sends nothing. */
+  defaultDisabled?: boolean;
+  /** With `none`, this is the host id the worker still sends on, when there is one. */
+  hostServedModel?: string;
   endpointUrl?: string;
   model?: string;
 }
@@ -1126,21 +1149,32 @@ export function observerProviderCheck(options: ObserverProviderCheckOptions): Ch
         required: false,
       };
     }
+    const missingKeyDetail = 'openai-compatible configured, but required API key is missing (set CLAUDE_MEM_OPENAI_COMPAT_API_KEY in settings.json or OPENAI_COMPAT_API_KEY in .env)';
     if (!compat.hasModel) {
+      // `none` removes only implicit defaults. A usable host id is still sent
+      // by the worker, but not without the endpoint's credentials.
+      if (compat.requiresKey && !compat.hasKey) {
+        return { name, status: 'warn', detail: missingKeyDetail, required: false };
+      }
+      if (compat.defaultDisabled && compat.hostServedModel) {
+        return {
+          name,
+          status: 'ok',
+          detail: `openai-compatible (${compat.hostServedModel} via ${compat.endpointUrl || 'configured endpoint'}, from the host model)`,
+          required: false,
+        };
+      }
       return {
         name,
         status: 'warn',
-        detail: 'openai-compatible configured, but no model is configured (set CLAUDE_MEM_OPENAI_COMPAT_MODEL in settings.json)',
+        detail: compat.defaultDisabled
+          ? 'openai-compatible configured, but CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL=none disables the implicit default; the provider stays selected and stops without sending (set CLAUDE_MEM_OPENAI_COMPAT_MODEL in settings.json to capture with this endpoint)'
+          : 'openai-compatible configured, but no model is configured (set CLAUDE_MEM_OPENAI_COMPAT_MODEL in settings.json)',
         required: false,
       };
     }
     if (compat.requiresKey && !compat.hasKey) {
-      return {
-        name,
-        status: 'warn',
-        detail: 'openai-compatible configured, but required API key is missing (set CLAUDE_MEM_OPENAI_COMPAT_API_KEY in settings.json or OPENAI_COMPAT_API_KEY in .env)',
-        required: false,
-      };
+      return { name, status: 'warn', detail: missingKeyDetail, required: false };
     }
     return {
       name,
@@ -1243,6 +1277,55 @@ export function databaseFileCheck(
   };
 }
 
+type CloudSyncSettings = Pick<SettingsDefaults, 'CLAUDE_MEM_CLOUD_SYNC_TOKEN' | 'CLAUDE_MEM_CLOUD_SYNC_USER_ID' | 'CLAUDE_MEM_CLOUD_SYNC_HUB_URL'>;
+
+/**
+ * Cloud Sync as the worker resolves it: the shared configured predicate and
+ * hub URL check. Only the hub's host is printed: doctor output gets pasted
+ * into public issues, and a URL can carry credentials or a token query.
+ */
+function describeCloudSync(settings: CloudSyncSettings): { text: string; refused: boolean } {
+  if (!isCloudSyncConfigured(settings)) {
+    if ((settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL ?? '').trim() === '') return { text: 'Cloud Sync: off', refused: false };
+    const missing = (settings.CLAUDE_MEM_CLOUD_SYNC_TOKEN ?? '') === '' ? 'no token' : 'no user id';
+    return { text: `Cloud Sync: off (${missing})`, refused: false };
+  }
+  const hub = checkCloudSyncHubUrl(settings.CLAUDE_MEM_CLOUD_SYNC_HUB_URL);
+  if (hub.refusal) return { text: hub.refusal, refused: true };
+  if (hub.url === CANONICAL_CLOUD_SYNC_HUB_URL) return { text: 'Cloud Sync: canonical hub', refused: false };
+  return { text: `Cloud Sync: custom hub (${new URL(hub.url).host})`, refused: false };
+}
+
+/**
+ * Report the settings file a user can actually fix: missing, unreadable or
+ * unparsable, plus Cloud Sync as the worker resolves it. A UTF-8 BOM is fine:
+ * the loader strips it. Not required: a settings problem must be visible
+ * without turning `doctor` into a failing gate for every install.
+ */
+export function settingsFileCheck(settingsPath: string, settings: CloudSyncSettings): CheckResult {
+  const name = 'Settings file';
+  if (!existsSync(settingsPath)) {
+    return { name, status: 'warn', detail: `not found at ${settingsPath} — defaults apply`, required: false };
+  }
+  let raw: string;
+  try {
+    raw = readFileSync(settingsPath, 'utf8');
+  } catch (error: unknown) {
+    return { name, status: 'fail', detail: `unreadable: ${error instanceof Error ? error.message : String(error)}`, required: false };
+  }
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw.replace(/^\uFEFF/, ''));
+  } catch {
+    return { name, status: 'fail', detail: 'not valid JSON — readers fall back to defaults (check for a truncated write)', required: false };
+  }
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { name, status: 'fail', detail: 'not a JSON object — readers fall back to defaults', required: false };
+  }
+  const sync = describeCloudSync(settings);
+  return { name, status: sync.refused ? 'warn' : 'ok', detail: `valid JSON · ${sync.text}`, required: false };
+}
+
 export async function runDoctorCommand(): Promise<void> {
   const checks: CheckResult[] = [];
   const dataDir = resolveDataDir();
@@ -1291,9 +1374,51 @@ export async function runDoctorCommand(): Promise<void> {
     if (codexHooks) checks.push(codexHooks);
   }
 
+  // Settings are read once for the remaining rows; readOnly keeps doctor from
+  // seeding or migrating the file.
+  const doctorSettings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, true, { readOnly: true });
+  checks.push(settingsFileCheck(USER_SETTINGS_PATH, doctorSettings));
+  const compatPreset = resolveOpenAICompatPreset(doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_PRESET);
+  const compatConfiguredModel = (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL ?? '').trim();
+  // One resolution, shared by the Host model row and the observer provider row:
+  // an explicit model wins, `none` removes the implicit default, and anything
+  // else replaces it. Never fall back to the raw preset default here.
+  const compatModel = compatConfiguredModel || resolvePresetDefaultModel(
+    doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL,
+    compatPreset.defaultModel,
+  );
+  // The disable sentinel has one definition in resolvePresetDefaultModel():
+  // probe it with a non-empty stand-in default to tell `none` from a preset
+  // that simply has no default. An explicit model still wins over it.
+  const defaultDisabled = !compatConfiguredModel
+    && resolvePresetDefaultModel(doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL, 'sentinel-default') === '';
+
   // 3d. claude-mem's own updater: on or off, what it last did, and the fix
   // when an automatic update may have left the install not working.
   checks.push(autoUpdateCheck(autoUpdateDoctorSources(pluginRoot)));
+
+  // 3e. The host's OpenCode model, as the observer would resolve it. Read-only
+  // and warn-only: the shared helper supplies both the line and the word's
+  // status, so doctor cannot disagree with the worker about either.
+  const hostModelDiagnostic = diagnoseHostModel({
+    settings: doctorSettings,
+    fallbackModel: compatModel,
+    // `none` is the operator's choice, not a refusal by the endpoint.
+    fallbackReason: (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_DEFAULT_MODEL ?? '').trim().toLowerCase() === 'none'
+      ? 'none'
+      : undefined,
+    hostOptions: { cwd: process.cwd() },
+    apiUrl: (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL ?? '').trim() || compatPreset.baseUrl,
+  });
+  // The worker still sends on a usable host id when the implicit default is
+  // disabled; the provider row must report that id, not a stopped capture.
+  const hostServedModel = defaultDisabled ? hostModelDiagnostic.endpointId : undefined;
+  checks.push({
+    name: 'Host model',
+    status: HOST_MODEL_STATUS_WORDS[hostModelDiagnostic.status].check,
+    detail: hostModelDiagnostic.line,
+    required: false,
+  });
 
   // 4. Marketplace runtime root materialized. The .install-version marker is
   // written only by the npx installer; installs via Claude Code's own plugin
@@ -1336,7 +1461,6 @@ export async function runDoctorCommand(): Promise<void> {
 
   // 5. Worker health.
   // Where this client reaches the worker: settings.json, with env vars overriding it.
-  const doctorSettings = SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH, true, { readOnly: true });
   const configuredClaudePath = doctorSettings.CLAUDE_CODE_PATH?.trim() || process.env.CLAUDE_CODE_PATH?.trim() || undefined;
   const detectedClaudeCode = detectClaudeCodeVersion(configuredClaudePath);
 
@@ -1361,7 +1485,7 @@ export async function runDoctorCommand(): Promise<void> {
     chromaChecks = doctorChecks.chroma;
     dependencyChecks = doctorChecks.dependencies;
   } catch (error: unknown) {
-    if (error instanceof InvalidWorkerUrlError) workerDetail = error.message;
+    if (error instanceof InvalidWorkerUrlError || error instanceof InvalidWorkerPortError) workerDetail = error.message;
     // otherwise leave as fail
   }
   checks.push({
@@ -1383,11 +1507,8 @@ export async function runDoctorCommand(): Promise<void> {
     doctorSettings.CLAUDE_MEM_GEMINI_API_KEYS || getCredential('GEMINI_API_KEYS') || '',
   );
 
-  const compatPreset = resolveOpenAICompatPreset(doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_PRESET);
   const compatConfiguredBaseUrl = (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_BASE_URL ?? '').trim();
   const compatBaseUrl = compatConfiguredBaseUrl || compatPreset.baseUrl;
-  const compatConfiguredModel = (doctorSettings.CLAUDE_MEM_OPENAI_COMPAT_MODEL ?? '').trim();
-  const compatModel = compatConfiguredModel || compatPreset.defaultModel;
   const compatRequiresApiKey = compatConfiguredBaseUrl
     ? !isLocalEndpointUrl(compatConfiguredBaseUrl)
     : compatPreset.requiresApiKey;
@@ -1412,6 +1533,8 @@ export async function runDoctorCommand(): Promise<void> {
       hasModel: Boolean(compatModel),
       hasKey: compatKeys.length > 0,
       requiresKey: compatRequiresApiKey,
+      defaultDisabled,
+      hostServedModel,
       endpointUrl: compatBaseUrl,
       model: compatModel,
     },

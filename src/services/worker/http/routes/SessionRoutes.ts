@@ -73,6 +73,26 @@ import type { TelegramWrapupFormatterInput } from '../../../integrations/Telegra
 
 export const MAX_USER_PROMPT_BYTES = 256 * 1024;
 
+/**
+ * Apply one prompt's observer selection to a live session. The model and the
+ * provider are one host choice: the provider selects the map entry that
+ * translates the model. A provider replaces the stored one whenever it
+ * arrives; a prompt without a provider keeps the previous one only while the
+ * model is unchanged, because only a new model makes that provider stale. A
+ * prompt without a model changes nothing.
+ */
+function applyObserverSelection(
+  session: { observerModel?: string; observerProvider?: string },
+  observerModel: string | undefined,
+  observerProvider: string | undefined,
+): void {
+  if (!observerModel) return;
+  const modelChanged = session.observerModel !== observerModel;
+  session.observerModel = observerModel;
+  if (observerProvider) session.observerProvider = observerProvider;
+  else if (modelChanged) session.observerProvider = undefined;
+}
+
 // The session write endpoints are state-changing, so a browser page served
 // from a different local port may not call them. Origin-less callers (hooks,
 // the CLI, curl) pass. There is deliberately no requireLocalhost here: remote
@@ -170,7 +190,8 @@ export class SessionRoutes extends BaseRouteHandler {
     const activeSession = this.sessionManager.getSession(input.sessionDbId);
     const selection = activeSession?.currentProvider
       ? { provider: activeSession.currentProvider, gatewayProbeClaimId: null }
-      : selectProviderForGenerator(activeSession?.platformSource ?? input.platformSource);
+      : selectProviderForGenerator(activeSession?.platformSource ?? input.platformSource, activeSession?.observerModel);
+    if (selection.capBlocked) throw new Error('CMEM credits are exhausted and the configured fallback is unavailable');
     const activeModelId = activeSession?.currentProvider ? activeSession.lastModelId : undefined;
 
     try {
@@ -221,7 +242,8 @@ export class SessionRoutes extends BaseRouteHandler {
       // Each session is paced on the provider its own source dispatches to.
       const probed = new Set<SelectableProvider>();
       sessionIds = sessionIds.filter(sessionDbId => {
-        const provider = getSelectedProvider(this.sessionManager.getSession(sessionDbId)?.platformSource);
+        const session = this.sessionManager.getSession(sessionDbId);
+        const provider = getSelectedProvider(session?.platformSource, session?.observerModel);
         const cooldown = getQuotaCooldown(provider);
         // The quota-fallback credential serves while the primary one is held, so it paces nothing.
         if (!cooldown || !cooldownAppliesToCurrentAccount(cooldown)
@@ -309,8 +331,20 @@ export class SessionRoutes extends BaseRouteHandler {
 
     // The claiming variant: this path is about to SEND, so it must take the
     // single gateway re-probe rather than merely reading the clock.
-    const selection = selectProviderForGenerator(session.platformSource);
+    const selection = selectProviderForGenerator(session.platformSource, session.observerModel);
     const selectedProvider = selection.provider;
+    if (selection.capBlocked || (source === 'cmem-cap-fallback' && selectedProvider === 'openrouter')) {
+      releaseCmemGatewayProbe(selection.gatewayProbeClaimId);
+      if (!session.generatorPromise) {
+        this.sessionManager.discardBufferedWork(sessionDbId);
+        session.pendingAgentId = null;
+        session.pendingAgentType = null;
+        session.paidSendBudget = undefined;
+        session.pausedReason = 'quota';
+      }
+      logger.warn('SESSION', 'CMEM credits exhausted and no local provider can take this work', { sessionId: sessionDbId });
+      return;
+    }
 
     if (!session.generatorPromise) {
       // Overflow breaker (#3800). Recycling twice without producing a
@@ -713,6 +747,14 @@ export class SessionRoutes extends BaseRouteHandler {
     // The checkout `project` was resolved from, and how (gate P1-2).
     cwd: z.string().optional(),
     projectKeySource: z.string().optional(),
+    // Endpoint-ready observer model id from the host's session-init. `.catch`
+    // drops a malformed value instead of failing the prompt on safeParse:
+    // validateBody would otherwise turn it into a 400 before this handler runs.
+    observerModel: z.string().min(1).max(200).refine(value => value.trim().length > 0).optional().catch(undefined),
+    // The host provider id that selected observerModel: a map key for the
+    // session's endpoints, never a model name. Same drop-don't-fail rule; it
+    // must also be a single token (no whitespace or control characters).
+    observerProvider: z.string().min(1).max(200).refine(value => value.trim().length > 0 && !/[\s\x00-\x1f\x7f]/.test(value)).optional().catch(undefined),
   }).passthrough();
 
   private static readonly observationsByClaudeIdSchema = z.object({
@@ -850,12 +892,18 @@ export class SessionRoutes extends BaseRouteHandler {
   }
 
   private handleSessionInitByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
-    const { contentSessionId } = req.body;
+    const { contentSessionId, observerModel, observerProvider } = req.body;
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
 
     const rawPrompt = typeof req.body.prompt === 'string' ? req.body.prompt : undefined;
     const platformSource = this.getPlatformSourceFromRequest(req);
     const customTitle = req.body.customTitle || undefined;
+    // The model and provider are one host choice, even though they arrive as
+    // two fields: a provider selects the map entry that translates the model.
+    // A provider without a model is a missed model read and changes nothing;
+    // a model without a provider only drops the old provider when the model
+    // changed, so an unchanged id keeps the map that already translates it.
+    const hasObserverModel = typeof observerModel === 'string' && observerModel.trim().length > 0;
 
     if (rawPrompt && isInternalProtocolPayload(rawPrompt)) {
       logger.debug('HTTP', 'session-init: skipping internal protocol payload before session creation', { contentSessionId });
@@ -989,16 +1037,22 @@ export class SessionRoutes extends BaseRouteHandler {
     };
 
     if (!cleanedPrompt || cleanedPrompt.trim() === '') {
+      // v77: anchor the private turn so tool uses during it resolve to it and
+      // are suppressed (PrivacyCheckValidator's entirely-private branch), and
+      // so the next public turn is numbered after it. The anchor holds no
+      // text: user_prompts — and every reader of it, from Cloud Sync's drain
+      // to /api/prompts and My Work — never sees a private turn.
+      const anchoredPromptNumber = store.savePrivatePromptTurn(contentSessionId, sessionDbId, eventOccurredAtEpochMs);
       recordWorkStatePrivacy(store.db, telemetryAttribution, true);
       logger.debug('HOOK', 'Session init - prompt entirely private', {
         sessionId: sessionDbId,
-        promptNumber,
+        promptNumber: anchoredPromptNumber,
         originalLength: prompt.length
       });
 
       res.json({
         sessionDbId,
-        promptNumber,
+        promptNumber: anchoredPromptNumber,
         skipped: true,
         reason: 'private'
       });
@@ -1025,9 +1079,29 @@ export class SessionRoutes extends BaseRouteHandler {
     }
     // Legacy callers retain same-text retry protection. Native IDs distinguish
     // intentional repeated prompts without delaying the user's next turn.
-    const duplicatePrompt = nativeAnchor
+    let duplicatePrompt = nativeAnchor
       ? (nativeAnchor.duplicate ? { id: nativeAnchor.id, prompt_number: nativeAnchor.promptNumber } : undefined)
       : store.findRecentDuplicateUserPrompt(contentSessionId, cleanedPrompt, USER_PROMPT_DEDUPE_WINDOW_MS, sessionDbId);
+    // A public re-ask that repeats an earlier prompt's text would collapse
+    // onto that older row, and when a private turn came in between, its tool
+    // uses would then resolve to that newer private-turn anchor and be
+    // suppressed. When the re-ask's own source time — the same clock the
+    // work-state recorder trusts for coverage boundaries — is strictly newer
+    // than everything already recorded for the session (the newest public row
+    // and every anchor), it is a genuine new turn: save it as one. A retry
+    // carries its original time — not strictly newer than the boundary the
+    // re-ask itself set — and an untimed re-ask cannot prove newness, so both
+    // stay deduped and the anchor's suppression holds. With no private turn
+    // after the duplicated row, legacy same-text retry protection is unchanged.
+    if (!nativeAnchor && duplicatePrompt
+      && store.hasPrivatePromptTurnAfter(sessionDbId, duplicatePrompt.prompt_number)) {
+      const reaskAt = telemetryAttribution.enqueuedAtEpochMs;
+      const boundaryAt = store.latestPromptTurnBoundaryAt(sessionDbId);
+      if (typeof reaskAt === 'number' && Number.isFinite(reaskAt) && boundaryAt !== null
+        && reaskAt > boundaryAt) {
+        duplicatePrompt = undefined;
+      }
+    }
 
     // A newer public submission reopens coverage even if its text reuses a row.
     // The recorder rejects missing/old timestamps and preserves newer boundaries.
@@ -1035,11 +1109,25 @@ export class SessionRoutes extends BaseRouteHandler {
 
     if (duplicatePrompt) {
       const activeSession = this.sessionManager.getSession(sessionDbId);
+      // A retry still carries the host's current observer model, but only the
+      // live turn or a newer durable turn may refresh the live selection. An
+      // older retry (or one without a model) must not clear a newer prompt's
+      // choice. The prompt stays skipped either way (no new paid send).
+      const refreshObserverModel = hasObserverModel && activeSession !== undefined
+        && (activeSession.lastPromptNumber === duplicatePrompt.prompt_number
+          || activeSession.lastPromptNumber < duplicatePrompt.prompt_number);
+      // A retry refreshes the pair like the accepted path: an unchanged model
+      // keeps its provider, a new model carries its own provider or none.
+      if (refreshObserverModel) applyObserverSelection(activeSession, observerModel, observerProvider);
       // The durable claim can survive an initialization failure. Repair only
       // a stale live native turn; cold sessions remain lazy and older retries
       // must never replace a newer prompt's context.
       if (nativeAnchor && activeSession && activeSession.lastPromptNumber < duplicatePrompt.prompt_number) {
-        this.sessionManager.initializeSession(sessionDbId, sdkPrompt, duplicatePrompt.prompt_number, project);
+        const repairedSession = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, duplicatePrompt.prompt_number, project);
+        // The repaired session is a different object: apply the pair only in
+        // the repair case. An unchanged model keeps its provider; a new one
+        // never outlives it.
+        applyObserverSelection(repairedSession, observerModel, observerProvider);
       }
       const contextInjected = activeSession !== undefined;
       logger.debug('SESSION', 'Duplicate user prompt skipped', {
@@ -1099,6 +1187,12 @@ export class SessionRoutes extends BaseRouteHandler {
 
     if (platformSource !== 'cursor') {
       const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+      // Only a prompt that carried a model changes the choice: the host's model read is best-effort (V2 gives it
+      // 250 ms), so a prompt without one is a missed read, not a session that went back to the configured model.
+      // A provider is stored only with the model that arrived with it: an
+      // unchanged model keeps the provider that already translates it, a new
+      // model carries its own provider or none.
+      applyObserverSelection(session, observerModel, observerProvider);
 
       // The row this request saved, by id. A newest-by-timestamp lookup can
       // return a neighbouring turn saved in the same millisecond.
@@ -1149,7 +1243,10 @@ export class SessionRoutes extends BaseRouteHandler {
     } else {
       // Cursor creates its observer lazily, but accepted prompts still update an existing session.
       if (this.sessionManager.getSession(sessionDbId)) {
-        this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+        const session = this.sessionManager.initializeSession(sessionDbId, sdkPrompt, promptNumber, project);
+        // Same pair rule as the OpenCode branch: an unchanged model keeps its
+        // provider, a new model carries its own provider or none.
+        applyObserverSelection(session, observerModel, observerProvider);
       }
       logger.debug('HTTP', 'session-init: Skipping SDK agent init for Cursor platform', { sessionDbId, promptNumber });
     }

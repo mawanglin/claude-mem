@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync, spawn } from 'child_process';
-import { existsSync, readFileSync, mkdirSync, chmodSync, appendFileSync, writeFileSync } from 'fs';
+import { existsSync, readFileSync, mkdirSync, chmodSync, appendFileSync } from 'fs';
 import { join, dirname, resolve, basename } from 'path';
 import { homedir } from 'os';
 import { fileURLToPath } from 'url';
@@ -141,7 +141,10 @@ function isPluginDisabledInClaudeSettings() {
     const configDir = process.env.CLAUDE_CONFIG_DIR || join(homedir(), '.claude');
     const settingsPath = join(configDir, 'settings.json');
     if (!existsSync(settingsPath)) return false;
-    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8'));
+    // Strip a UTF-8 BOM, as the worker's own plugin-state reader does for the
+    // same file: a settings.json saved by Notepad or PowerShell starts with
+    // one, and this runner must reach the same answer as the worker.
+    const settings = JSON.parse(readFileSync(settingsPath, 'utf-8').replace(/^\uFEFF/, ''));
     // No optional chaining (?.) here: this launcher must parse on the oldest
     // Node that any host might invoke it with. Some Claude Code installs run
     // hooks under a bundled pre-ES2020 Node whose ESM loader throws
@@ -339,27 +342,23 @@ if (child.stdin) {
 
       // IO discipline (see src/shared/hook-io.ts intent vocabulary):
       // - this stderr write is a USER_HINT (Claude Code surfaces it inline).
-      // - the CAPTURE_BROKEN marker file below is a DIAGNOSTIC durable signal for
-      //   the next session-start hint.
+      // - the runner-errors.log entry below is the DIAGNOSTIC durable record.
       // - exit 0 below is the EXIT_SIGNAL per CLAUDE.md (Windows Terminal tab
-      //   management); the marker file, not the exit code, is the durable failure
-      //   signal. bun-runner runs in its own node process BEFORE hookCommand's
+      //   management); the log entry, not the exit code, is the durable failure
+      //   record. bun-runner runs in its own node process BEFORE hookCommand's
       //   stderr buffer is installed, so this write is never swallowed.
 
       // Write to stderr so Claude Code surfaces the diagnostic.
       console.error(diagnostic);
 
-      // Persist diagnostic to the runner-errors log and drop a CAPTURE_BROKEN marker
-      // file so the next session-start hint can surface the failure. We exit 0 to
-      // honor the project's exit-code strategy (worker/hook errors exit 0 to
-      // prevent Windows Terminal tab pileup) — the marker file is the durable
-      // signal that something is wrong, not the exit code.
+      // Persist the diagnostic to the runner-errors log. We exit 0 to honor the
+      // project's exit-code strategy (worker/hook errors exit 0 to prevent
+      // Windows Terminal tab pileup) — the log entry is the durable record that
+      // something is wrong, not the exit code.
       try {
         const logsDir = join(dataDir, 'logs');
         mkdirSync(logsDir, { recursive: true });
         appendFileSync(join(logsDir, 'runner-errors.log'), diagnostic + '\n\n');
-        mkdirSync(dataDir, { recursive: true });
-        writeFileSync(join(dataDir, 'CAPTURE_BROKEN'), diagnostic + '\n');
       } catch (writeErr) {
         console.error(`[bun-runner] failed to persist diagnostic: ${writeErr && writeErr.message ? writeErr.message : writeErr}`);
       }
