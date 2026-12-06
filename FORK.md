@@ -106,6 +106,27 @@ hook 全部报 `Executable not found in $PATH: "claude-mem"`。**升到 16.1.x �
 
 修复：`ln -s /config/.local/bin/claude-mem /usr/local/bin/claude-mem`（撤销：删除这个链接）。
 
+**2026-12-04 容器重建后 `/usr/local/bin` 被重新生成，这个链接丢了，Claude Code 会话从 12-04 09:28 起一直没被记录**（Codex 会话不受影响，它的 hook 写的是绝对路径）。
+2026-12-06 重新建了这个链接，另在持久目录 `/config/.cargo/bin`（也在 PATH 上）放了同样的链接，容器再重建也不会丢。撤销：删除这两个链接。
+
+### `/config/.local/bin/claude-mem` 是原生 worker 二进制，升级后要重新编译
+
+这台机器上的 `claude-mem` 不是上游那个只负责转发到插件目录的小启动器（它的 `--version` 打印协议号，如 `6`），
+而是把打包好的 `worker-service.cjs` 编译成的原生二进制（`--version` 打印 `17.2.4-cob.N`），**代码在二进制里**。
+Claude Code 和 Codex 的 hook 都调用它，所以**只更新插件目录不够，hook 仍跑旧代码**（cob.2 部署时就因此让 Codex 会话没带上账号）。每次升级在 `npm run build` 之后：
+
+```bash
+bun build --compile --minify --compile-autoload-package-json --external sharp \
+  --define __CMEM_MEDIA_STANDALONE__=true --entry-naming '[name].js' \
+  ./plugin/scripts/worker-service.cjs ./plugin/scripts/context-read-worker.cjs ./plugin/scripts/work-view-read-worker.cjs \
+  --outfile /tmp/claude-mem.new
+/tmp/claude-mem.new --version          # 应为新版本号
+cp -p /config/.local/bin/claude-mem <备份目录>/ && mv /tmp/claude-mem.new /config/.local/bin/claude-mem
+```
+
+不要用 `npm run build:cli-binary`：它从 TypeScript 源码编译，不注入版本号（`0.0.0-dev`），hook 与 worker 版本对不上。
+`claude plugin update` 后新版本缓存目录没有 `node_modules`，要在该目录 `bun install --production`。
+
 ### Codex
 
 1. `codex plugin add claude-mem@claude-mem-local`（插件源就是 `~/.claude/plugins/marketplaces/thedotmack`，即 fork 的 `custom`）。
@@ -137,6 +158,15 @@ hook 全部报 `Executable not found in $PATH: "claude-mem"`。**升到 16.1.x �
 
 没能参与验证的账号：personal（订阅提示付款逾期）、默认 `~/.claude`（登录已过期）。
 
+## 验证结果（2026-12-06，17.2.4-cob.2）
+
+| 验证 | 结果 |
+|---|---|
+| Codex 会话用自己的账号 | `codex exec` 短会话（会话 343）：`Generator auto-starting (observation) using Codex`，生成总结 #3731，没有任何 Claude 记录 |
+| Claude Code 会话用自己的账号 | 修好 PATH 后当前会话（344）立即开始记录，存下观察 #27071 |
+| 账号额度用完不借用 | `.claude-work` 的 5 小时额度到 98%，额度保护暂停该账号；同账号的 `claude -p` 会话（345）被跳过，没有转去用 Codex 或其他 Claude 账号 |
+| 完整快速测试集 | 与改动前对比无新增失败；只在本机出现的失败来自 ACL 文件系统（权限类测试）和时区（日期格式测试），改动前同样失败 |
+
 ## 同步上游的流程
 
 ```bash
@@ -153,6 +183,8 @@ for r in github_2008 gitea_local gitea_bird gitea_jdxb vscode_2008; do git push 
 claude plugin marketplace update thedotmack
 claude plugin update claude-mem@thedotmack -y
 codex plugin add claude-mem@claude-mem-local
+# 新版本缓存目录里 bun install --production
+# 重新编译并替换 /config/.local/bin/claude-mem（见上面"原生 worker 二进制"一节）
 # 用新版本缓存目录里的 scripts/worker-service.cjs stop / start 重启 worker
 ```
 
