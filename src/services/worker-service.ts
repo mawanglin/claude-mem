@@ -167,6 +167,9 @@ import {
   handleMuseCodeCommand
 } from './integrations/MuseCodeHooksInstaller.js';
 import {
+  handleAtomCodeCommand
+} from './integrations/AtomCodeHooksInstaller.js';
+import {
   handleAntigravityCliCommand,
   healStaleAntigravityHooksConfig
 } from './integrations/AntigravityCliHooksInstaller.js';
@@ -1208,7 +1211,7 @@ export class WorkerService implements WorkerRef {
       });
 
       logger.info('WORKER', 'Checking for one-time CWD remap...');
-      runOneTimeCwdRemap();
+      await runOneTimeCwdRemap();
 
       const chromaEnabled = settings.CLAUDE_MEM_CHROMA_ENABLED !== 'false';
       if (chromaEnabled) {
@@ -1932,10 +1935,25 @@ function printWorkerAliasHelp(): never {
   process.exit(1);
 }
 
+/**
+ * Exit with a usage error on any `--flag` the command does not know, like
+ * `prune` does: a typo such as `--dryrun` must not run the real, data-changing
+ * action. Value flags may also be written `--name=value`.
+ */
+function rejectUnknownCliFlags(args: string[], usage: string, booleanFlags: string[], valueFlags: string[] = []): void {
+  for (const arg of args) {
+    if (!arg.startsWith('--') || booleanFlags.includes(arg)) continue;
+    if (valueFlags.some(flag => arg === flag || arg.startsWith(`${flag}=`))) continue;
+    console.error(`Unknown argument: ${arg}`);
+    console.error(usage);
+    process.exit(1);
+  }
+}
+
 function printWorkerServiceUsage(): void {
   console.error('Usage: worker-service <command>');
   console.error('Commands: start, stop, restart, status, hook <platform> <event>, worker <command>, server <command>,');
-  console.error('  adopt, project, transcript, generate, clean, cleanup, cursor, grok, memory, kimi, aider, devin, zcode, mcode, muse-code, antigravity-cli,');
+  console.error('  adopt, project, transcript, generate, clean, cleanup, cursor, grok, memory, kimi, aider, devin, zcode, mcode, muse-code, atomcode, antigravity-cli,');
   console.error('  --daemon, --version, --help');
 }
 
@@ -2556,6 +2574,13 @@ export async function main() {
       break;
     }
 
+    case 'atomcode': {
+      const atomcodeSubcommand = process.argv[3];
+      const atomcodeResult = await handleAtomCodeCommand(atomcodeSubcommand, process.argv.slice(4));
+      process.exit(atomcodeResult);
+      break;
+    }
+
     case 'antigravity-cli': {
       const antigravitySubcommand = process.argv[3];
       const antigravityResult = await handleAntigravityCliCommand(antigravitySubcommand, process.argv.slice(4));
@@ -2608,6 +2633,7 @@ export async function main() {
     }
 
     case 'adopt': {
+      rejectUnknownCliFlags(commandArgs, 'Usage: adopt [--dry-run] [--branch <branch>] [--cwd <path>]', ['--dry-run'], ['--branch', '--cwd']);
       const dryRun = process.argv.includes('--dry-run');
       const branchValue = cliFlagValue(process.argv, '--branch');
       if (branchValue === null) {
@@ -2647,6 +2673,7 @@ export async function main() {
       // `project merge <from> <into> [--dry-run]` (plan-20 step 2): fold one
       // project's memory into another, sync-safe and non-destructive. Runs
       // inside the worker when one is up, so the Chroma patch can land.
+      rejectUnknownCliFlags(commandArgs, 'Usage: project merge <from> <into> [--dry-run]', ['--dry-run']);
       const [projectSubcommand, from, into] = process.argv.slice(3).filter(arg => !arg.startsWith('--'));
       if (projectSubcommand !== 'merge' || !from || !into) {
         console.error('Usage: project merge <from> <into> [--dry-run]');
@@ -2666,6 +2693,7 @@ export async function main() {
     }
 
     case 'cleanup': {
+      rejectUnknownCliFlags(commandArgs, 'Usage: cleanup [--dry-run]', ['--dry-run']);
       const dryRun = process.argv.includes('--dry-run');
       const counts = runOneTimeV12_4_3Cleanup(undefined, { dryRun });
       const tag = dryRun ? '(dry-run, no changes made)' : '(applied)';

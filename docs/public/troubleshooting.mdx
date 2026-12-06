@@ -160,18 +160,13 @@ work tracked in [issue #4068](https://github.com/thedotmack/claude-mem/issues/40
    npm install chromadb
    ```
 
-3. Check chromadb health:
-   ```bash
-   npm run chroma:health
-   ```
-
-4. Windows-specific: Ensure Python is in PATH:
+3. Windows-specific: Ensure Python is in PATH:
    ```bash
    where python
    # Should show Python installation path
    ```
 
-5. If Chroma continues to fail, hybrid search will gracefully degrade to SQLite FTS5 only
+4. If Chroma continues to fail, hybrid search will gracefully degrade to SQLite FTS5 only
 
 ### Turning off tool-hook capture (PreToolUse / PostToolUse)
 
@@ -551,17 +546,12 @@ claude-mem: memory hooks are not active: <reason>. Fix: run `npx claude-mem inst
    sqlite3 ~/.claude-mem/claude-mem.db "SELECT COUNT(*) FROM session_summaries;"
    ```
 
-2. View recent sessions:
-   ```bash
-   npm run test:context:verbose
-   ```
-
-3. Check database integrity:
+2. Check database integrity:
    ```bash
    sqlite3 ~/.claude-mem/claude-mem.db "PRAGMA integrity_check;"
    ```
 
-4. Manually test context hook:
+3. Manually test context hook:
    ```bash
    npm run test:context
    ```
@@ -617,6 +607,16 @@ Failed with non-blocking status code: ""bun"" is not recognized as an internal o
    ```
 
 3. Trim duplicate or dead PATH entries (Windows merges the machine and user PATH, and many installers add both).
+
+### Windows: a new session hangs at "Running SessionStart hook…" (antivirus sandbox)
+
+**Symptoms**: In the Claude desktop app, a new session never answers and stays on "Running SessionStart hook…". In Task Manager, `claude-mem.exe start` stays with no CPU time and no `bun.exe` child, and it can't be ended until you reboot. The same `claude-mem.exe` starts instantly from a terminal.
+
+**Cause**: claude-mem builds its `claude-mem.exe` launcher on your computer, so every update produces a new, unsigned file. Norton 360's Auto-Sandbox (Avast and AVG share the same engine) can hold such a file in its sandbox before it runs. Neither Claude Code's hook timeout nor claude-mem can end a process the antivirus holds before its first instruction. To confirm, check `C:\ProgramData\Norton\Antivirus\log\autosandbox.log` for an `Autosandbox candidate: …\claude-mem\bin\claude-mem.exe` line at the time of the hang.
+
+**Fix**: In your antivirus, add an exception for `%LOCALAPPDATA%\claude-mem\bin\claude-mem.exe`. The Claude desktop app is an MSIX package and may see its own copy of that folder, so also add `%LOCALAPPDATA%\Packages\Claude_<id>\LocalCache\Local\claude-mem\bin\claude-mem.exe` (the `Claude_<id>` folder name differs per install). Then start a new session.
+
+Reported and diagnosed by [@Youriptv26](https://github.com/Youriptv26) in [issue #6723](https://github.com/thedotmack/claude-mem/issues/6723).
 
 ### Dependencies Not Installing
 

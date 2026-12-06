@@ -29,6 +29,7 @@ import { withoutLoadedRulesPointer } from '../../shared/claude-code-rules-import
 import { dispatchClaudeMemMessage, formatClaudeMemMessage, nextClaudeMemMessage } from '../../shared/claude-mem-messages.js';
 import { proTrialLine } from '../../shared/pro-promo.js';
 import { providersMappedBySource } from '../../shared/provider-by-source.js';
+import { getSelectedProvider } from '../../services/worker/provider-dispatch.js';
 import {
   cmemGatewayRole,
   hasShownProFallbackNotice,
@@ -533,25 +534,11 @@ export const contextHandler: EventHandler = {
     const notices: string[] = [];
     if (onboardingNotice) notices.push(onboardingNotice);
 
-    // Issue #2215: surface stale OAuth token marker as a session-start hint.
-    // Marker is written by EnvManager.buildIsolatedEnvWithFreshOAuth() when
-    // a previous worker spawn detected an expired keychain entry.
-    // Other observer providers do not use Claude credentials. Keep the hint
-    // for a configured Claude route, including the gateway's active fallback.
-    // Any source can be mapped to its own provider, so a mapped route counts
-    // like the global one: a mapped gateway is memory's provider for its
-    // sessions, and its expiry notice below must still reach the user.
-    const mappedProviders = providersMappedBySource(settings.CLAUDE_MEM_PROVIDER_BY_SOURCE);
-    const gatewayRole = cmemGatewayRole(
-      mappedProviders.includes('openrouter') ? { ...settings, CLAUDE_MEM_PROVIDER: 'openrouter' } : settings,
-    );
-    // Empty is the default fallback, the Anthropic plan (provider-dispatch's readQuotaFallbackProvider).
-    const fallbackSetting = String(settings.CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER ?? '').trim();
-    const usesClaudeCredentials = (settings.CLAUDE_MEM_PROVIDER || 'claude') === 'claude'
-      || mappedProviders.includes('claude')
-      || fallbackSetting === 'claude' || fallbackSetting === ''
-      || (gatewayRole === 'primary' && Boolean(settings.CLAUDE_MEM_PRO_FALLBACK_AT));
-    const staleReason = usesClaudeCredentials ? readStaleMarker() : null;
+    // The marker is shared, but the login only matters to sessions whose
+    // observer is currently routed to Claude. The read-only dispatch does not
+    // claim a quota or gateway probe.
+    const reason = readStaleMarker();
+    const staleReason = reason && getSelectedProvider(input.platform) === 'claude' ? reason : null;
     if (staleReason) {
       // The observer authenticates with the Claude Code CLI credentials
       // (keychain service "Claude Code-credentials", see oauth-token.ts), not
@@ -575,6 +562,10 @@ export const contextHandler: EventHandler = {
     // The gateway as the opt-in quota fallback gets the same notice with its
     // own consequence: dispatch skips it while it turns the account away, and
     // without this the user would never learn why the fallback stopped.
+    const mappedProviders = providersMappedBySource(settings.CLAUDE_MEM_PROVIDER_BY_SOURCE);
+    const gatewayRole = cmemGatewayRole(
+      mappedProviders.includes('openrouter') ? { ...settings, CLAUDE_MEM_PROVIDER: 'openrouter' } : settings,
+    );
     const fallbackActive = settings.CLAUDE_MEM_PRO_FALLBACK_AT !== '' && gatewayRole !== null;
     const showFallbackNotice = fallbackActive && !hasShownProFallbackNotice();
     if (showFallbackNotice) {

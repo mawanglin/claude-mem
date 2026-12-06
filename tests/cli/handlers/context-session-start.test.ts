@@ -12,6 +12,7 @@ import {
 } from '../../../src/shared/session-start-card-slot.js';
 import { TEAMBRAIN_DISCOVERY_LINE, TEAMBRAIN_DISCOVERY_NOTICE_MARKER } from '../../../src/shared/teambrain.js';
 import { paths } from '../../../src/shared/paths.js';
+import { SettingsDefaultsManager } from '../../../src/shared/SettingsDefaultsManager.js';
 import { serverSessionStartBudgetMs } from '../../../src/shared/host-hook-limits.js';
 import {
   contextCacheDir,
@@ -525,39 +526,42 @@ describe('contextHandler SessionStart path', () => {
     expect(startup.hookSpecificOutput?.hookEventName).toBe('SessionStart');
   });
 
-  const loginHintCases: Array<{
-    name: string; provider: string; quotaFallback?: string; bySource?: string;
-    baseUrl?: string; fallbackAt?: boolean; expectHint: boolean;
-  }> = [
-    ...['codex', 'openai-compatible', 'openrouter', 'gemini'].map(provider => ({
-      name: `${provider} with fallback off`, provider, quotaFallback: 'off', expectHint: false,
-    })),
-    ...['claude', ''].map(provider => ({ name: provider || 'default', provider, expectHint: true })),
-    { name: 'default fallback', provider: 'gemini', quotaFallback: '', expectHint: true },
-    { name: 'Claude fallback', provider: 'codex', quotaFallback: ' claude ', expectHint: true },
-    { name: 'gateway fallback', provider: 'openrouter', baseUrl: 'https://cmem.ai/api/gateway', fallbackAt: true, expectHint: true },
-    { name: 'source mapped to Claude', provider: 'codex', quotaFallback: 'gemini', bySource: '{"claude":"claude"}', expectHint: true },
-    { name: 'source mapped elsewhere', provider: 'codex', quotaFallback: 'gemini', bySource: '{"cursor":"gemini"}', expectHint: false },
-    { name: 'malformed source map', provider: 'codex', quotaFallback: 'gemini', bySource: '{"claude":"nope"}', expectHint: false },
-  ];
+  const loginHintCases = [
+    { name: 'Codex mapping overrides global Claude', provider: 'claude', platform: 'codex', bySource: '{"codex":"codex","claude":"claude"}', expectHint: false },
+    { name: 'Gemini mapping overrides global Claude', provider: 'claude', platform: 'gemini', bySource: '{"gemini":"gemini","claude":"claude"}', expectHint: false },
+    { name: 'Claude mapping applies to its own source', provider: 'codex', platform: 'claude-code', bySource: '{"claude":"claude"}', expectHint: true },
+    { name: 'Codex can explicitly use Claude', provider: 'codex', platform: 'codex', bySource: '{"codex":"claude"}', expectHint: true },
+    { name: 'Claude mapping elsewhere with explicit Claude backup', provider: 'codex', platform: 'codex', bySource: '{"claude":"claude"}', quotaFallback: 'claude', expectHint: false },
+    { name: 'Malformed map falls back to global Codex', provider: 'codex', platform: 'codex', bySource: '{"codex":"nope"}', expectHint: false },
+    { name: 'Unmapped session uses global Claude', provider: 'claude', platform: 'codex', bySource: '', expectHint: true },
+  ] as const;
 
   for (const row of loginHintCases) {
-    it(`shows the Claude login hint exactly when needed: ${row.name}`, async () => {
+    it(`scopes the Claude login hint to observer dispatch: ${row.name}`, async () => {
       provider = row.provider;
-      quotaFallbackProvider = row.quotaFallback ?? '';
-      providerBySource = row.bySource ?? '';
-      openRouterBaseUrl = row.baseUrl ?? '';
-      proFallbackAt = row.fallbackAt ? new Date().toISOString() : '';
+      providerBySource = row.bySource;
+      quotaFallbackProvider = 'quotaFallback' in row ? row.quotaFallback : '';
       staleReason = 'expired keychain entry';
-      const { contextHandler } = await import('../../../src/cli/handlers/context.js');
-      const result = await contextHandler.execute({ sessionId: `login-hint-${row.name}`, cwd: '/tmp/repo', platform: 'codex' });
-      const output = result.hookSpecificOutput?.additionalContext;
-      if (row.expectHint) {
-        expect(output).toContain('Claude Code OAuth token is stale');
-        expect(output).toContain('claude auth login');
-      } else {
-        expect(output).not.toContain('claude auth login');
-        if (!row.bySource) expect(output).toBe('context from worker');
+      const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
+      const loadSettings = spyOn(SettingsDefaultsManager, 'loadFromFile').mockReturnValue({
+        ...settings,
+        CLAUDE_MEM_PROVIDER: provider,
+        CLAUDE_MEM_PROVIDER_BY_SOURCE: providerBySource,
+        CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: quotaFallbackProvider,
+        CLAUDE_MEM_GEMINI_API_KEY: 'test-gemini-key',
+      });
+      try {
+        const { contextHandler } = await import('../../../src/cli/handlers/context.js');
+        const result = await contextHandler.execute({ sessionId: `login-hint-${row.name}`, cwd: '/tmp/repo', platform: row.platform });
+        const output = result.hookSpecificOutput?.additionalContext;
+        if (row.expectHint) {
+          expect(output).toContain('Claude Code OAuth token is stale');
+          expect(output).toContain('claude auth login');
+        } else {
+          expect(output).not.toContain('claude auth login');
+        }
+      } finally {
+        loadSettings.mockRestore();
       }
     });
   }

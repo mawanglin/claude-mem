@@ -1319,7 +1319,7 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_CHROMA_UVX_PATH: "",
         // Empty = search uv's install folders, then PATH (#4195)
         CLAUDE_MEM_SEARCH_RECENCY_DAYS: "90",
-        // Date-less semantic search only ranks matches from the last N days (#4770). 0 = no window (every match eligible); an explicit dateStart/dateEnd always wins. Restart the worker after changing it
+        // Per-prompt injection, date-ordered search and the timeline only rank matches from the last N days (#4770); relevance-ordered search reads any age. 0 = no window (every match eligible); an explicit dateStart/dateEnd always wins. Restart the worker after changing it
         CLAUDE_MEM_SEARCH_MAX_DISTANCE: "",
         // Empty disables the semantic cutoff; keyword matches are unaffected. Restart after changing it.
         // Worker-native cloud sync: credentials come from cmem.ai → Connect.
@@ -1377,6 +1377,8 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_ONLINE_SIGNUP_AT: "",
         CLAUDE_MEM_ONLINE_SIGNUP_SENT: "",
         // 'true' once the waitlist accepted it, 'false' to retry next install
+        CLAUDE_MEM_CLAUDE_AUTO_MEMORY_DISABLED: "",
+        // 'true' when install wrote CLAUDE_CODE_DISABLE_AUTO_MEMORY itself; uninstall removes only then
         CLAUDE_MEM_PRO_PLAN: "",
         // 'trial' | 'pro' | 'none' — plan reported by the poll on ready
         CLAUDE_MEM_PRO_FALLBACK_AT: "",
@@ -1417,12 +1419,14 @@ var init_SettingsDefaultsManager = __esm({
         // Model for every My Work refresh step on the selected API provider; empty keeps the provider's configured model
         CLAUDE_MEM_WORK_VIEW_API_TIMEOUT_MS: String(DEFAULT_API_AGENT_LIMITS.timeoutMs),
         CLAUDE_MEM_WORK_VIEW_MAX_OUTPUT_TOKENS: String(DEFAULT_API_AGENT_LIMITS.maxOutputTokens),
+        CLAUDE_MEM_WORK_VIEW_REVIEW_BATCH: "8",
+        // Most groups one review question carries; each question is also measured against the refresh's input budget and split before it would pass it (#6766). File/env only.
         CLAUDE_MEM_CORPUS_AGENT: "",
         // Which agent answers knowledge-corpus prime/query/reprime: '' uses the Claude Agent SDK (the Claude subscription); 'api' answers over chat completions on the selected openrouter/openai-compatible provider and spends that provider's credit
         CLAUDE_MEM_API_AGENT_EXTRA_BODY: "",
         // JSON object merged into every api agent request (My Work refresh, corpus), e.g. {"chat_template_kwargs":{"enable_thinking":false}} for vLLM (#6223). Parsed like CLAUDE_MEM_OPENROUTER_EXTRA_BODY; never sets reasoning or response_format. File/env only
         CLAUDE_MEM_WORK_VIEW_TEXT_LANGUAGE: "",
-        // Language for My Work's generated text (titles, reviews, story), such as 'Turkish'. No extra model call; empty uses the language the grouping step finds in the owner's asks, decided once per run (#5660)
+        // Language for My Work's generated text (titles, reviews, story), such as 'Turkish'. Empty uses the language the grouping step finds in the owner's asks (#5660), else the one an earlier run recorded, else the computer's own (LC_ALL/LC_MESSAGES/LANG, macOS's preferred language, else English)
         // Automatic local DB snapshots (BackupManager). Off by default; opt-in.
         CLAUDE_MEM_BACKUP_ENABLED: "false",
         CLAUDE_MEM_BACKUP_INTERVAL_HOURS: "24",
@@ -3056,7 +3060,8 @@ function globToRegex(pattern) {
   regex = regex.replace(/(^|\/)\*\*(?=\/)/g, "$1<<<GLOBSTAR_DIR>>>").replace(/\*\*/g, "<<<GLOBSTAR>>>").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/<<<GLOBSTAR>>>/g, ".*").replace(/<<<GLOBSTAR_DIR>>>\//g, "(?:.*/)?");
   return new RegExp(`^${regex}$`, "s");
 }
-function matchesGlobPattern(pattern, normalizedPath, pathBasename) {
+function matchesGlobPattern(rawPattern, normalizedPath, pathBasename) {
+  const pattern = rawPattern.replace(/[\\/]+$/, "") || rawPattern;
   const regex = globToRegex(pattern);
   if (regex.test(normalizedPath) || regex.test(pathBasename)) return true;
   if (pattern.replace(/\\/g, "/").endsWith("/**")) {
@@ -28380,6 +28385,65 @@ function removeFile(path4) {
     if (error62.code !== "ENOENT") throw error62;
   }
 }
+function membershipSafeBatches(changes, shared, size) {
+  if (changes.length <= size) return [changes];
+  const membersOf = (record2) => record2 && !record2.deleted && Array.isArray(record2.value?.members) ? record2.value.members : [];
+  const giver = /* @__PURE__ */ new Map();
+  const taken = changes.map((change) => {
+    if (change.kind !== "group") return [];
+    const before = new Set(membersOf(shared.records.get(sharedRecordKey("group", change.key))));
+    const after = new Set(change.deleted ? [] : change.value?.members ?? []);
+    return { before, after };
+  }).map((claims, index) => {
+    if (!claims.before) return [];
+    for (const member of claims.before) if (!claims.after.has(member)) giver.set(member, index);
+    return [...claims.after].filter((member) => !claims.before.has(member));
+  });
+  const edges = taken.map((members3) => [...new Set(members3.filter((member) => giver.has(member)).map((member) => giver.get(member)))]);
+  const order = changes.map(() => -1), low = [], onStack = [], stack = [], units = [];
+  let counter = 0;
+  const visit2 = (node2) => {
+    order[node2] = low[node2] = counter++;
+    stack.push(node2);
+    onStack[node2] = true;
+  };
+  for (let root = 0; root < changes.length; root++) {
+    if (order[root] !== -1) continue;
+    visit2(root);
+    const work = [[root, 0]];
+    while (work.length) {
+      const frame = work.at(-1), node2 = frame[0];
+      if (frame[1] < edges[node2].length) {
+        const target = edges[node2][frame[1]++];
+        if (order[target] === -1) {
+          visit2(target);
+          work.push([target, 0]);
+        } else if (onStack[target]) low[node2] = Math.min(low[node2], order[target]);
+        continue;
+      }
+      work.pop();
+      if (work.length) low[work.at(-1)[0]] = Math.min(low[work.at(-1)[0]], low[node2]);
+      if (low[node2] !== order[node2]) continue;
+      const unit = [];
+      let member;
+      do {
+        member = stack.pop();
+        onStack[member] = false;
+        unit.push(member);
+      } while (member !== node2);
+      units.push(unit.sort((a, b) => a - b));
+    }
+  }
+  const batches = [[]];
+  for (const unit of units) {
+    if (batches.at(-1).length + unit.length > size) batches.push([]);
+    for (const index of unit) {
+      if (batches.at(-1).length === size) batches.push([]);
+      batches.at(-1).push(changes[index]);
+    }
+  }
+  return batches.filter((batch) => batch.length);
+}
 var SharedLedgerAdapter = class {
   constructor(db, { directory, deviceId, project = "__my_work__", notify = () => {
   } }) {
@@ -28567,9 +28631,20 @@ var SharedLedgerAdapter = class {
           const existing = shared.records.get(key);
           if (!Object.hasOwn(prior.bases, key) && existing && sharedValueHash(change.kind, change.key, change.value, change.deleted) === (existing.valueHash ?? existing.hash)) change.expectedHash = existing.hash;
         }
-        const result = publishSharedRecords(this.db, { deviceId: this.deviceId, project: this.project, updates: changes, validateValue: isSharedProjectionValue, reader: this.sharedReader(), readState: shared });
+        const reader = this.sharedReader();
+        let published = 0;
+        for (const [index, batch] of membershipSafeBatches(changes, shared, SHARED_WORK_MAX_UPDATES).entries()) {
+          published += publishSharedRecords(this.db, {
+            deviceId: this.deviceId,
+            project: this.project,
+            updates: batch,
+            validateValue: isSharedProjectionValue,
+            reader,
+            ...index === 0 ? { readState: shared } : {}
+          }).changed;
+        }
         this.remember(name, value, updates, this.shared(), true, value === null);
-        if (result.changed) changed = { rules: changes.some((change) => change.kind === "story") };
+        if (published) changed = { rules: changes.some((change) => change.kind === "story") };
       }).immediate();
     } catch (error62) {
       if (!isTransientSqliteBusy(error62)) throw error62;
@@ -28714,8 +28789,8 @@ var SharedLedgerAdapter = class {
       throw new Error("Shared My Work has a conflicting decision; retained the previous complete state");
     }
     const safe = updates;
-    for (let offset = 0; offset < safe.length; offset += 512) {
-      changed += publishSharedRecords(this.db, { deviceId: this.deviceId, project: this.project, updates: safe.slice(offset, offset + 512), validateValue: isSharedProjectionValue, reader: this.sharedReader() }).changed;
+    for (let offset = 0; offset < safe.length; offset += SHARED_WORK_MAX_UPDATES) {
+      changed += publishSharedRecords(this.db, { deviceId: this.deviceId, project: this.project, updates: safe.slice(offset, offset + SHARED_WORK_MAX_UPDATES), validateValue: isSharedProjectionValue, reader: this.sharedReader() }).changed;
     }
     if (changed) this.notify({ rules: safe.some((update) => update.kind === "story") });
     if (changed) this.lastSignature = null;
