@@ -1072,6 +1072,7 @@ var init_SettingsDefaultsManager = __esm({
         // default stays 'claude'.
         CLAUDE_MEM_PROVIDER: "claude",
         CLAUDE_MEM_PROVIDER_BY_SOURCE: "",
+        CLAUDE_MEM_OWN_ACCOUNT_ONLY: "true",
         CLAUDE_MEM_OBSERVER_ENABLED: "true",
         // 'false' disables new observation and session-summary capture calls
         // Image capture is on: the viewer's "Keep images" switch turns it off.
@@ -4811,6 +4812,29 @@ var init_session_claude_profile = __esm({
   }
 });
 
+// src/shared/platform-source.ts
+var GROK_BUILD_PLATFORM_SOURCE;
+var init_platform_source = __esm({
+  "src/shared/platform-source.ts"() {
+    "use strict";
+    GROK_BUILD_PLATFORM_SOURCE = "grok-build";
+  }
+});
+
+// src/shared/session-account.ts
+import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
+var codexHomeStorage;
+var init_session_account = __esm({
+  "src/shared/session-account.ts"() {
+    "use strict";
+    init_paths();
+    init_SettingsDefaultsManager();
+    init_platform_source();
+    init_session_claude_profile();
+    codexHomeStorage = new AsyncLocalStorage2();
+  }
+});
+
 // src/shared/oauth-token.ts
 import { execFile } from "child_process";
 import { promisify } from "util";
@@ -4822,6 +4846,7 @@ var init_oauth_token = __esm({
     init_SettingsDefaultsManager();
     init_logger();
     init_session_claude_profile();
+    init_session_account();
     execFileAsync = promisify(execFile);
   }
 });
@@ -4867,6 +4892,7 @@ var init_EnvManager = __esm({
     init_atomic_json();
     init_SettingsDefaultsManager();
     init_oauth_token();
+    init_session_account();
     CREDENTIAL_KEYS = [
       "ANTHROPIC_API_KEY",
       "ANTHROPIC_FALLBACK_API_KEY",
@@ -6770,10 +6796,8 @@ function judgedStatusFor(recordedStatus, judgedState) {
   return status === recorded ? null : status;
 }
 
-// src/shared/platform-source.ts
-var GROK_BUILD_PLATFORM_SOURCE = "grok-build";
-
 // src/services/work-view/agent-view.mjs
+init_platform_source();
 var PROJECT_KEY = (value) => String(value ?? "").replace(/[A-Z]/g, (c) => c.toLowerCase());
 var PLATFORMS = { codex: "Codex", claude: "Claude Code", gemini: "Gemini CLI", "gemini-cli": "Gemini CLI", "antigravity-cli": "Antigravity CLI", [GROK_BUILD_PLATFORM_SOURCE]: "Grok Build", kimi: "Kimi", "hermes-cli": "Hermes", "pi-agent": "Pi" };
 var platformLabel = (platform) => PLATFORMS[platform] ?? compactText(platform, 48) ?? "Unassigned";

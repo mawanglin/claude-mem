@@ -26,6 +26,7 @@ import {
   isDependencyStatusInCooldown,
 } from './dependency-health.js';
 import { getClaudeFallbackReadinessOverride } from './claude-fallback-readiness-override.js';
+import { inOwnAccountSession } from './session-account.js';
 
 /** Whether Claude Code recorded a signed-in account in a `.claude.json`. */
 function claudeJsonHasSignedInAccount(claudeJsonFile: string): boolean {
@@ -76,6 +77,8 @@ export function hasClaudeSubscriptionLogin(): boolean {
  * around it (nor the OAuth token sent to it).
  */
 export function claudeQuotaStandIn(): ClaudeCredential | null {
+  // Fork (Cob): an own-account session runs on its own login or not at all.
+  if (inOwnAccountSession()) return null;
   const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
   const target = settings.CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD;
   if (target !== 'subscription' && target !== 'api-key') return null;

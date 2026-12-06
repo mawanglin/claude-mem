@@ -7,8 +7,10 @@ import {
   CODEX_MALFORMED_OUTPUT_CODE,
   CODEX_NO_AGENT_MESSAGE_CODE,
   CODEX_SETUP_REQUIRED_CODE,
+  CodexAppServerClient,
   type CodexAppServerTurnResult,
 } from './CodexAppServerClient.js';
+import { currentSessionCodexHome, runWithSessionCodexHome } from '../../shared/session-account.js';
 import { CodexAppServerPool, boundedInteger } from './CodexAppServerPool.js';
 import { ClassifiedProviderError, CODEX_AUTH_FROM_EXIT_TEXT_CODE, CODEX_COOLDOWN_REFUSAL_CODE, isClassified } from './provider-errors.js';
 import type { PaidSendBudget } from './paid-send-budget.js';
@@ -283,12 +285,42 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
   protected readonly forwardEmptyMessageResponse = true;
   /** Per session: app-server faults since its last served request (see query). */
   private readonly serverFaultsBySession = new Map<number, number>();
-  private readonly appServer = new CodexAppServerPool(boundedInteger(
-    SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_CODEX_MAX_CONCURRENT_AGENTS, 2, 8,
-  ));
+  /**
+   * Fork (Cob): one app-server pool per Codex account. A session's requests run
+   * only on the pool of its own CODEX_HOME (session-account.ts); work outside a
+   * session keeps the worker's own home under the '' key.
+   */
+  private appServerPools?: Map<string, CodexAppServerPool>;
+
+  private get appServers(): Map<string, CodexAppServerPool> {
+    this.appServerPools ??= new Map();
+    return this.appServerPools;
+  }
+
+  private get appServer(): CodexAppServerPool {
+    const home = currentSessionCodexHome() ?? '';
+    let pool = this.appServers.get(home);
+    if (!pool) {
+      pool = new CodexAppServerPool(
+        boundedInteger(SettingsDefaultsManager.loadFromFile(USER_SETTINGS_PATH).CLAUDE_MEM_CODEX_MAX_CONCURRENT_AGENTS, 2, 8),
+        () => new CodexAppServerClient(home ? { nativeCodexHome: home } : {}),
+      );
+      this.appServers.set(home, pool);
+    }
+    return pool;
+  }
+
+  /** Install the pool for the account running here (tests inject a local client this way). */
+  private set appServer(pool: CodexAppServerPool) {
+    this.appServers.set(currentSessionCodexHome() ?? '', pool);
+  }
 
   async close(): Promise<void> {
-    await this.appServer.close();
+    const pools = [...this.appServers.values()];
+    this.appServers.clear();
+    const results = await Promise.allSettled(pools.map(pool => pool.close()));
+    const failure = results.find(result => result.status === 'rejected');
+    if (failure?.status === 'rejected') throw failure.reason;
   }
 
   protected getConfig(): CodexConfig {
@@ -449,6 +481,10 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
     abortSignal: AbortSignal | undefined,
     paidSendBudget: PaidSendBudget | undefined,
   ): Promise<CodexAppServerTurnResult> {
+    // The app-server calls beforeSend/onFailure from its own event handlers;
+    // bind them to this session's account so its breaker is the one read and armed.
+    const home = currentSessionCodexHome();
+    const inAccount = <T>(fn: () => T): T => runWithSessionCodexHome(home, fn);
     return this.appServer.withClient((client, admittedSignal) => withRetry(async attemptSignal => {
       try {
         return await client.runTurn({
@@ -461,7 +497,7 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
           // Rechecked after the wait for the serialized app-server: the request
           // this one queued behind may have found setup broken or armed the
           // breaker.
-          beforeSend: () => {
+          beforeSend: () => inAccount(() => {
             attemptSignal.throwIfAborted();
             const setup = getDependencyStatus('codex_cli');
             if (setup && isDependencyStatusInCooldown(setup, CODEX_CLI_SETUP_RECHECK_COOLDOWN_MS)) {
@@ -471,11 +507,11 @@ export class CodexProvider extends OpenAICompatibleProvider<CodexConfig> {
             }
             const cooldown = getQuotaCooldown('codex');
             if (cooldown && isQuotaCooldownActive('codex')) throw cooldownRefusal(cooldown);
-          },
-          onFailure: error => {
+          }),
+          onFailure: error => inAccount(() => {
             if (attemptSignal.aborted) return;
             publishCodexFailure(isClassified(error) ? error : classifyCodexError(error));
-          },
+          }),
         });
       } catch (error) {
         if (attemptSignal.aborted || isClassified(error)) throw error;

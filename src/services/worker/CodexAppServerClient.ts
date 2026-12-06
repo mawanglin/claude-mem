@@ -418,9 +418,10 @@ function requireCodexChatGptLogin(nativeCodexHome: string): string {
   return nativeAuth;
 }
 
-export function hasCodexChatGptLogin(): boolean {
+/** `codexHome`: the account to check (fork: the session's own); defaults to the worker's. */
+export function hasCodexChatGptLogin(codexHome?: string): boolean {
   try {
-    requireCodexChatGptLogin(resolveNativeCodexHome());
+    requireCodexChatGptLogin(resolveNativeCodexHome(codexHome));
     return true;
   } catch {
     return false;

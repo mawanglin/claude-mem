@@ -19,6 +19,7 @@ import {
   type ClaudeCredentialProfile,
   type OAuthTokenResult,
 } from './oauth-token.js';
+import { inOwnAccountSession } from './session-account.js';
 
 /** #2753 — the credential profile's label for logging (never the token itself): 'default' for the bare keychain entry, else the config dir's basename. */
 function resolveConfigDirProfileLabel(): string {
@@ -455,6 +456,16 @@ export async function buildIsolatedEnvWithFreshOAuth(
 
   if (!includeCredentials) return isolatedEnv;
 
+  // Fork (Cob): an own-account session runs on the login of its own Claude
+  // account and nothing else (session-account.ts). Keys, tokens and gateways
+  // in ~/.claude-mem/.env belong to no session, so they never stand in for it.
+  const ownAccount = inOwnAccountSession();
+  if (ownAccount) {
+    delete isolatedEnv.ANTHROPIC_API_KEY;
+    delete isolatedEnv.ANTHROPIC_AUTH_TOKEN;
+    delete isolatedEnv.ANTHROPIC_BASE_URL;
+  }
+
   // Custom gateway: never inject OAuth (would leak the user's Anthropic OAuth
   // token to a third-party gateway). The user must explicitly configure a
   // gateway-appropriate token in ~/.claude-mem/.env if their gateway requires
@@ -509,7 +520,7 @@ export async function buildIsolatedEnvWithFreshOAuth(
   // credential store. It needs no refresh, so no spawned child ever rotates a
   // refresh token a worker recycle could interrupt, and a stored login reaching
   // its end date no longer stops capture (#5307).
-  const configuredToken = loadClaudeMemEnv().CLAUDE_CODE_OAUTH_TOKEN;
+  const configuredToken = ownAccount ? undefined : loadClaudeMemEnv().CLAUDE_CODE_OAUTH_TOKEN;
   if (configuredToken) {
     const expiresAt = decodeJwtExpMs(configuredToken);
     if (!isPastExpiry(expiresAt)) {

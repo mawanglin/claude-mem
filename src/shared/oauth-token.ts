@@ -19,6 +19,7 @@ import { paths, CLAUDE_CONFIG_DIR, DEFAULT_CLAUDE_CONFIG_DIR, expandTilde } from
 import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
 import { logger } from '../utils/logger.js';
 import { currentSessionClaudeProfile } from './session-claude-profile.js';
+import { inOwnAccountSession, ownAccountOnly } from './session-account.js';
 
 const execFileAsync = promisify(execFile);
 
@@ -119,12 +120,11 @@ export interface ClaudeCredentialProfile {
  * disagree about which credential the child will look for.
  */
 export function resolveClaudeCredentialProfile(settingValue?: string): ClaudeCredentialProfile {
-  // Fork (Cob): with no explicit setting, a session generator uses the account
-  // of the Claude Code process that captured it (session-claude-profile.ts).
-  if (!settingValue?.trim()) {
-    const sessionProfile = currentSessionClaudeProfile();
-    if (sessionProfile) return { ...sessionProfile };
-  }
+  // Fork (Cob): a session generator always uses the account of the Claude Code
+  // process that captured it (session-claude-profile.ts), even over an explicit
+  // setting: a session spends only its own account (session-account.ts).
+  const sessionProfile = currentSessionClaudeProfile();
+  if (sessionProfile && (!settingValue?.trim() || ownAccountOnly())) return { ...sessionProfile };
   const configDir = resolveEffectiveClaudeConfigDir(settingValue);
   const explicitConfigDir = settingValue?.trim()
     ? configDir !== DEFAULT_CLAUDE_CONFIG_DIR
@@ -813,6 +813,9 @@ export async function readClaudeOAuthToken(
 
   const storedResult = await readStoredClaudeCredential(credentialProfile, execImpl);
   if (storedResult.kind === 'present') return storedResult;
+  // Fork (Cob): the worker's own CLAUDE_CODE_OAUTH_TOKEN is not the session's
+  // account, so an own-account session never falls back to it.
+  if (inOwnAccountSession()) return storedResult;
 
   const envResult = readEnvOAuthToken();
   if (envResult.kind === 'present') return envResult;
@@ -824,27 +827,56 @@ export async function readClaudeOAuthToken(
 
 /**
  * Marker file pattern: when a recent spawn returned `expired`, write a marker
- * at `${DATA_DIR}/oauth-stale.marker` so the session-start hook can surface a
- * clear "run /login in Claude Code" message to the user. The marker is
- * cleared once the token is refreshed and a `present` result is observed.
+ * so the session-start hook can surface a clear "run /login in Claude Code"
+ * message to the user. The marker is cleared once the token is refreshed and a
+ * `present` result is observed.
+ *
+ * Fork (Cob): one marker per Claude account (config dir), so a login that ended
+ * in one account is only reported to sessions of that account, never to another
+ * account or another app's session.
  */
-export function writeStaleMarker(reason: string): void {
+const LEGACY_STALE_MARKER = 'oauth-stale.marker';
+
+function staleMarkerPath(configDir: string): string {
+  // CLAUDE_MEM_OWN_ACCOUNT_ONLY=false keeps upstream's one shared marker.
+  if (!ownAccountOnly()) return join(paths.dataDir(), LEGACY_STALE_MARKER);
+  const suffix = createHash('sha256').update(configDir.normalize('NFC')).digest('hex').slice(0, 12);
+  return join(paths.dataDir(), `oauth-stale-${suffix}.marker`);
+}
+
+function currentProfileConfigDir(): string {
+  const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
+  return resolveClaudeCredentialProfile(settings.CLAUDE_MEM_CLAUDE_CONFIG_DIR).configDir;
+}
+
+function removeLegacyStaleMarker(): void {
+  if (!ownAccountOnly()) return;
+  try {
+    const legacy = join(paths.dataDir(), LEGACY_STALE_MARKER);
+    if (existsSync(legacy)) unlinkSync(legacy);
+  } catch {
+    // Best-effort: the legacy marker is no longer read.
+  }
+}
+
+export function writeStaleMarker(reason: string, configDir: string = currentProfileConfigDir()): void {
   try {
     const dir = paths.dataDir();
     if (!existsSync(dir)) mkdirSync(dir, { recursive: true, mode: 0o700 });
-    const markerPath = join(dir, 'oauth-stale.marker');
-    writeFileSync(markerPath, reason, { encoding: 'utf-8', mode: 0o600 });
+    writeFileSync(staleMarkerPath(configDir), reason, { encoding: 'utf-8', mode: 0o600 });
+    removeLegacyStaleMarker();
   } catch (error) {
     logger.warn('OAUTH', 'Failed to write oauth-stale marker', {}, error instanceof Error ? error : new Error(String(error)));
   }
 }
 
-export function clearStaleMarker(): void {
+export function clearStaleMarker(configDir: string = currentProfileConfigDir()): void {
   try {
-    const markerPath = join(paths.dataDir(), 'oauth-stale.marker');
+    const markerPath = staleMarkerPath(configDir);
     if (existsSync(markerPath)) {
       unlinkSync(markerPath);
     }
+    removeLegacyStaleMarker();
   } catch {
     // Best-effort: if we can't clear the marker, the session-start hook will
     // surface a stale message even though the token is actually fresh. The
@@ -852,9 +884,10 @@ export function clearStaleMarker(): void {
   }
 }
 
-export function readStaleMarker(): string | undefined {
+/** The stale-login reason recorded for the Claude account in `configDir`, if any. */
+export function readStaleMarker(configDir: string = currentProfileConfigDir()): string | undefined {
   try {
-    const markerPath = join(paths.dataDir(), 'oauth-stale.marker');
+    const markerPath = staleMarkerPath(configDir);
     if (!existsSync(markerPath)) return undefined;
     return readFileSync(markerPath, 'utf-8');
   } catch (error) {

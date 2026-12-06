@@ -23,6 +23,8 @@ import { loadFromFileOnce } from '../../shared/hook-settings.js';
 import { shouldTrackProject } from '../../shared/should-track-project.js';
 import { isProjectExcluded } from '../../utils/project-filter.js';
 import { readStaleMarker } from '../../shared/oauth-token.js';
+import { ownClaudeConfigDirHeaderValue, profileFromHeaderValue } from '../../shared/session-claude-profile.js';
+import { hookHostPlatform, ownAccountOnly } from '../../shared/session-account.js';
 import { clipUtf16 } from '../../shared/relayed-text.js';
 import { normalizePlatformSource } from '../../shared/platform-source.js';
 import { withoutLoadedRulesPointer } from '../../shared/claude-code-rules-import.js';
@@ -537,7 +539,11 @@ export const contextHandler: EventHandler = {
     // The marker is shared, but the login only matters to sessions whose
     // observer is currently routed to Claude. The read-only dispatch does not
     // claim a quota or gateway probe.
-    const reason = readStaleMarker();
+    // Fork (Cob): markers are kept per Claude account. Only a Claude Code
+    // session reads one, and only its own account's (session-account.ts).
+    const ownHeader = ownClaudeConfigDirHeaderValue(process.env, hookHostPlatform());
+    const ownProfile = ownHeader === undefined ? null : profileFromHeaderValue(ownHeader);
+    const reason = ownProfile ? readStaleMarker(ownProfile.configDir) : ownAccountOnly() ? undefined : readStaleMarker();
     const staleReason = reason && getSelectedProvider(input.platform) === 'claude' ? reason : null;
     if (staleReason) {
       // The observer authenticates with the Claude Code CLI credentials

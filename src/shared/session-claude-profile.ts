@@ -40,9 +40,16 @@ export const CLAUDE_CONFIG_DIR_HEADER = 'x-claude-mem-claude-config-dir';
  * so their sessions keep the worker-wide account). Claude Code sets
  * CLAUDE_PROJECT_DIR for every hook it runs.
  */
-export function ownClaudeConfigDirHeaderValue(env: NodeJS.ProcessEnv = process.env): string | undefined {
+export function ownClaudeConfigDirHeaderValue(
+  env: NodeJS.ProcessEnv = process.env,
+  host?: string,
+): string | undefined {
+  // A hook of another app (Codex, Gemini CLI, Grok …) never names a Claude
+  // account, even when its shell happens to export CLAUDE_CONFIG_DIR.
+  if (host !== undefined && host !== 'claude-code') return undefined;
   const configDir = env.CLAUDE_CONFIG_DIR?.trim();
   if (configDir) return configDir;
+  if (host === 'claude-code') return '';
   return env.CLAUDE_PROJECT_DIR || env.CLAUDECODE ? '' : undefined;
 }
 

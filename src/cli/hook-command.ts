@@ -36,6 +36,7 @@ import { loadFromFileOnce } from '../shared/hook-settings.js';
 import { isObserverCaptureEnabled } from '../shared/observer-capture.js';
 import { isPluginDisabledInCodexConfig } from '../shared/plugin-state.js';
 import { GROK_BUILD_PLATFORM_SOURCE } from '../shared/platform-source.js';
+import { setHookHostPlatform } from '../shared/session-account.js';
 
 export interface HookCommandOptions {
   skipExit?: boolean;
@@ -108,6 +109,8 @@ async function executeHookPipeline(
 
 export async function hookCommand(rawPlatform: string, event: string, options: HookCommandOptions = {}): Promise<number> {
   const platform = canonicalIntegrationId(rawPlatform);
+  // Fork (Cob): requests to the worker name this app's own account (session-account.ts).
+  setHookHostPlatform(hookHostPlatform(platform));
   resetHookIoState();
   resetWorkerUnreachableState();
   // Register the hook event for the threshold-gated hook_failed telemetry

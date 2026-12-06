@@ -95,8 +95,11 @@ describe('per-session Claude account', () => {
     expect(ownClaudeConfigDirHeaderValue({ CLAUDE_CONFIG_DIR: '/somewhere/.claude-work' })).toBe('/somewhere/.claude-work');
     // A Claude Code hook on the default profile.
     expect(ownClaudeConfigDirHeaderValue({ CLAUDE_PROJECT_DIR: '/repo' })).toBe('');
-    // Codex and other hosts name no Claude account: the worker-wide one applies.
+    // Codex and other hosts name no Claude account.
     expect(ownClaudeConfigDirHeaderValue({ CODEX_HOME: '/home/x/.codex' })).toBeUndefined();
+    // Not even when another app's shell exports CLAUDE_CONFIG_DIR.
+    expect(ownClaudeConfigDirHeaderValue({ CLAUDE_CONFIG_DIR: '/somewhere/.claude-work' }, 'codex')).toBeUndefined();
+    expect(ownClaudeConfigDirHeaderValue({ CLAUDE_PROJECT_DIR: '/repo' }, 'claude-code')).toBe('');
   });
 
   it('resolves credentials, spawn env and quota key from the session account', () => {
@@ -117,11 +120,22 @@ describe('per-session Claude account', () => {
     });
   });
 
-  it('keeps an explicit CLAUDE_MEM_CLAUDE_CONFIG_DIR ahead of the session account', () => {
+  it('keeps the session account ahead of an explicit CLAUDE_MEM_CLAUDE_CONFIG_DIR', () => {
     const pinned = accountDir();
     const sales = accountDir();
     writeFileSync(paths.settings(), JSON.stringify({ CLAUDE_MEM_CLAUDE_CONFIG_DIR: pinned }), 'utf-8');
 
+    // A session spends only its own account; the setting covers work outside sessions.
+    process.env.CLAUDE_MEM_OWN_ACCOUNT_ONLY = 'true';
+    try {
+      runWithSessionClaudeProfile({ configDir: sales, explicitConfigDir: true }, () => {
+        expect(buildIsolatedEnv(false).CLAUDE_CONFIG_DIR).toBe(sales);
+      });
+      expect(buildIsolatedEnv(false).CLAUDE_CONFIG_DIR).toBe(pinned);
+    } finally {
+      process.env.CLAUDE_MEM_OWN_ACCOUNT_ONLY = 'false';
+    }
+    // With the rule off, the explicit setting pins every session (upstream behaviour).
     runWithSessionClaudeProfile({ configDir: sales, explicitConfigDir: true }, () => {
       expect(buildIsolatedEnv(false).CLAUDE_CONFIG_DIR).toBe(pinned);
     });

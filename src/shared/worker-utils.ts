@@ -34,6 +34,7 @@ import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
 import { CLAUDE_CONFIG_DIR_HEADER, ownClaudeConfigDirHeaderValue } from "./session-claude-profile.js";
+import { CODEX_HOME_HEADER, hookHostPlatform, ownCodexHomeHeaderValue } from "./session-account.js";
 import {
   AUTO_UPDATE_STATE_FILENAME,
   readAutoUpdateStateFile,
@@ -597,10 +598,13 @@ export function workerHttpRequest(
   const baseInit: RequestInit = { method };
   // Fork (Cob): name this process's Claude account so the worker bills the
   // session's observer to it (session-claude-profile.ts). A caller's own value wins.
-  const claudeConfigDir = ownClaudeConfigDirHeaderValue();
-  if (claudeConfigDir !== undefined || options.headers) {
+  // A Codex hook names its CODEX_HOME the same way (session-account.ts).
+  const claudeConfigDir = ownClaudeConfigDirHeaderValue(process.env, hookHostPlatform());
+  const codexHome = ownCodexHomeHeaderValue();
+  if (claudeConfigDir !== undefined || codexHome !== undefined || options.headers) {
     baseInit.headers = {
       ...(claudeConfigDir !== undefined ? { [CLAUDE_CONFIG_DIR_HEADER]: claudeConfigDir } : {}),
+      ...(codexHome !== undefined ? { [CODEX_HOME_HEADER]: codexHome } : {}),
       ...(options.headers ?? {}),
     };
   }

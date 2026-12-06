@@ -45,6 +45,7 @@ import { isOpenAICompatAvailable, isOpenAICompatSelected } from './OpenAICompatP
 import { hasCodexChatGptLogin } from './CodexAppServerClient.js';
 import { CODEX_CLI_SETUP_RECHECK_COOLDOWN_MS, getDependencyStatus, isDependencyStatusInCooldown } from '../../shared/dependency-health.js';
 import { isCodexSelected } from './CodexProvider.js';
+import { inOwnAccountSession, ownAccountProviderFor } from '../../shared/session-account.js';
 import { isClassified, type ClassifiedProviderError } from './provider-errors.js';
 import { canClaudeServeAsFallback, claudeQuotaStandIn } from '../../shared/claude-fallback-readiness.js';
 import {
@@ -223,6 +224,8 @@ export function quotaFallbackTarget(
   nowMs: number = Date.now(),
   sessionModel?: string,
 ): QuotaFallbackProvider | null {
+  // Fork (Cob): nothing stands in for an own-account session's account.
+  if (inOwnAccountSession()) return null;
   const fallback = readQuotaFallbackProvider();
   if (fallback === null || fallback === primary) return null;
   if (!isFallbackAvailable(fallback, sessionModel)) return null;
@@ -353,6 +356,8 @@ export function resetQuotaFallbackStateForTesting(): void {
  * `selectProviderForGenerator` instead, or it becomes part of the herd.
  */
 export function getSelectedProvider(platformSource?: string, sessionModel?: string): SelectableProvider {
+  const own = ownAccountProviderFor(platformSource);
+  if (own) return own;
   return routedProviderFor(primaryFor(platformSource, sessionModel), platformSource, sessionModel);
 }
 
@@ -520,6 +525,11 @@ setSessionProviderResolver(configuredProviderForSource);
  * is not a pause.
  */
 export function selectProviderForGenerator(platformSource?: string, sessionModel?: string): ProviderSelection {
+  // Fork (Cob): a session of an own-account app runs on its own provider and
+  // account only, never the configured one or a quota fallback
+  // (session-account.ts). Admission still withholds it while its breaker holds.
+  const own = ownAccountProviderFor(platformSource);
+  if (own) return { provider: own, gatewayProbeClaimId: null };
   return selectForPrimary(primaryFor(platformSource, sessionModel), platformSource, sessionModel);
 }
 

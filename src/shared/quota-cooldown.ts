@@ -38,10 +38,11 @@
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
 import { randomUUID } from 'crypto';
-import { dirname, join } from 'path';
+import { dirname, join, resolve } from 'path';
 import { paths } from './paths.js';
 import { logger } from '../utils/logger.js';
 import { resolveConfigDirProfileKey } from './EnvManager.js';
+import { currentSessionCodexHome, defaultCodexHome, ownAccountOnly } from './session-account.js';
 import {
   clearObserverQuotaCooldown,
   recordObserverQuotaCooldown,
@@ -110,7 +111,21 @@ export function setClaudeProfileResolverForTesting(resolver: (() => string) | nu
  * capture was paused.
  */
 export function cooldownAppliesToCurrentAccount(cooldown: { provider: string; profile?: string }): boolean {
-  return cooldown.provider !== 'claude' || cooldown.profile === resolveClaudeProfile();
+  const account = currentAccountProfile(cooldown.provider);
+  return account === undefined || cooldown.profile === account;
+}
+
+/**
+ * Fork (Cob): the account that `provider` requests bill right now, for the
+ * providers that have several on one machine. 'claude': the config-dir
+ * profile. 'codex': the CODEX_HOME of the session running here
+ * (session-account.ts), else the worker's own. Other providers: undefined,
+ * one account.
+ */
+function currentAccountProfile(provider: QuotaProvider | string): string | undefined {
+  if (provider === 'claude') return resolveClaudeProfile();
+  if (provider === 'codex' && ownAccountOnly()) return currentSessionCodexHome() ?? resolve(process.env.CODEX_HOME || defaultCodexHome());
+  return undefined;
 }
 
 function defaultCooldownFilePath(): string {
@@ -255,7 +270,7 @@ export interface QuotaCooldownState {
   message: string;
   /** Window the provider named, when it named one (e.g. 'weekly'). */
   window?: string;
-  /** 'claude' only: the config-dir profile whose quota was exhausted. */
+  /** 'claude': the config-dir profile whose quota was exhausted; 'codex' (fork): the CODEX_HOME. */
   profile?: string;
   armedAtMs: number;
   /**
@@ -304,15 +319,16 @@ export interface QuotaProbeAdmission {
 }
 
 /**
- * Fork (Cob): 'claude' breakers are kept per account. Sessions of different
- * Claude accounts run side by side in one worker (session-claude-profile.ts),
- * so one account's spent allowance must not drop or overwrite another's. Every
- * other provider has one account and keeps its plain key.
+ * Fork (Cob): 'claude' and 'codex' breakers are kept per account. Sessions of
+ * different accounts run side by side in one worker (session-account.ts), so
+ * one account's spent allowance must not drop, overwrite or hold another's.
+ * Every other provider has one account and keeps its plain key.
  */
 const cooldowns = new Map<string, QuotaCooldownState>();
 
 function cooldownKey(provider: QuotaProvider | string, profile?: string): string {
-  return provider === 'claude' ? `claude#${profile ?? resolveClaudeProfile()}` : provider;
+  const account = profile ?? currentAccountProfile(provider);
+  return account === undefined ? provider : `${provider}#${account}`;
 }
 
 /**
@@ -376,7 +392,9 @@ function armCooldown(
   const { profile, ...rest } = armed;
   const state: QuotaCooldownState = {
     ...rest,
-    ...(armed.provider === 'claude' ? { profile: profile ?? resolveClaudeProfile() } : {}),
+    ...((profile ?? currentAccountProfile(armed.provider)) !== undefined
+      ? { profile: profile ?? currentAccountProfile(armed.provider) }
+      : {}),
     // Re-arming ends whatever probe was in flight: this IS that probe failing.
     probeInFlightSinceMs: null,
     probeClaimId: null,

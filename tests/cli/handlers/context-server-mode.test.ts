@@ -121,6 +121,8 @@ function hookEnv(): Record<string, string> {
   env.CLAUDE_MEM_DATA_DIR = dataDir;
   env.CLAUDE_CONFIG_DIR = join(rootDir, 'claude-config');
   env.DO_NOT_TRACK = '1';
+  // Fork (Cob): this suite checks upstream's shared stale-login marker.
+  env.CLAUDE_MEM_OWN_ACCOUNT_ONLY = 'false';
   return env;
 }
 

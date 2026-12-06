@@ -63,6 +63,14 @@ import {
   sessionClaudeProfileFor,
 } from '../../../../shared/session-claude-profile.js';
 import {
+  CODEX_HOME_HEADER,
+  noteSessionCodexHome,
+  ownAccountProviderFor,
+  runWithSessionCodexHome,
+  sessionCodexHomeFor,
+} from '../../../../shared/session-account.js';
+import { hasCodexChatGptLogin } from '../../CodexAppServerClient.js';
+import {
   canAttemptClaudeCliSelfHeal,
   recordClaudeCliSelfHealAttempt,
   clearClaudeCliSelfHealAttempts,
@@ -240,8 +248,8 @@ export class SessionRoutes extends BaseRouteHandler {
     let sessionIds = this.sessionManager.getResumableSessionIds(includeOperatorOnly);
     if (!includeOperatorOnly && sessionIds.length > 0) {
       // Each session is paced on the provider its own source dispatches to.
-      const probed = new Set<SelectableProvider>();
-      sessionIds = sessionIds.filter(sessionDbId => {
+      const probed = new Set<string>();
+      sessionIds = sessionIds.filter(sessionDbId => this.runInSessionAccount(sessionDbId, () => {
         const session = this.sessionManager.getSession(sessionDbId);
         const provider = getSelectedProvider(session?.platformSource, session?.observerModel);
         const cooldown = getQuotaCooldown(provider);
@@ -249,10 +257,12 @@ export class SessionRoutes extends BaseRouteHandler {
         if (!cooldown || !cooldownAppliesToCurrentAccount(cooldown)
           || (provider === 'claude' && claudeQuotaStandIn())) return true;
         if (isQuotaCooldownActive(provider)) return false;
-        if (probed.has(provider)) return false;
-        probed.add(provider);
+        // Fork (Cob): each account has its own breaker, so pace per account.
+        const account = `${provider}#${cooldown.profile ?? ''}`;
+        if (probed.has(account)) return false;
+        probed.add(account);
         return true;
-      });
+      }));
     }
     for (const sessionDbId of sessionIds) {
       void this.ensureGeneratorRunning(sessionDbId, source).catch((error: unknown) => {
@@ -263,6 +273,37 @@ export class SessionRoutes extends BaseRouteHandler {
     return sessionIds.length;
   }
 
+  /** Run `fn` under the Claude and Codex account of the process that captured this session. */
+  private runInSessionAccount<T>(sessionDbId: number, fn: () => T): T {
+    const contentSessionId = this.sessionManager.getSession(sessionDbId)?.contentSessionId;
+    return runWithSessionClaudeProfile(
+      sessionClaudeProfileFor(contentSessionId),
+      () => runWithSessionCodexHome(sessionCodexHomeFor(contentSessionId), fn),
+    );
+  }
+
+  /**
+   * Fork (Cob): why a session of an own-account app cannot run on its own
+   * account right now, or null when it can (or the app is not one). Nothing
+   * else may stand in for that account.
+   */
+  private ownAccountRefusal(session: { platformSource?: string | null; contentSessionId: string }): string | null {
+    const provider = ownAccountProviderFor(session.platformSource);
+    if (provider === undefined) return null;
+    if (provider === null) return 'this app has no observer that runs on its own login';
+    if (provider === 'claude' && !sessionClaudeProfileFor(session.contentSessionId)) {
+      return 'the session did not name its Claude account';
+    }
+    if (provider === 'codex') {
+      const home = sessionCodexHomeFor(session.contentSessionId);
+      if (!home) return 'the session did not name its Codex account';
+      if (!hasCodexChatGptLogin(home)) return `the Codex account in ${home} is not logged in with ChatGPT`;
+    }
+    return null;
+  }
+
+  private readonly ownAccountRefusalsLogged = new Map<number, string>();
+
   public ensureGeneratorRunning(sessionDbId: number, source: string): Promise<void> {
     const priorTail = this.ensureGeneratorLocks.get(sessionDbId) ?? Promise.resolve();
     // .catch(() => {}) on the PRIOR tail only: one call's rejection must
@@ -272,11 +313,8 @@ export class SessionRoutes extends BaseRouteHandler {
     const tail: Promise<void> = priorTail
       .catch(() => {})
       // Fork (Cob): the whole admission + spawn path runs under the account of
-      // the Claude Code process that captured this session.
-      .then(() => runWithSessionClaudeProfile(
-        sessionClaudeProfileFor(this.sessionManager.getSession(sessionDbId)?.contentSessionId),
-        () => this.ensureGeneratorRunningLocked(sessionDbId, source),
-      ));
+      // the process that captured this session (session-account.ts).
+      .then(() => this.runInSessionAccount(sessionDbId, () => this.ensureGeneratorRunningLocked(sessionDbId, source)));
 
     this.ensureGeneratorLocks.set(sessionDbId, tail);
 
@@ -328,6 +366,28 @@ export class SessionRoutes extends BaseRouteHandler {
       logger.debug('SESSION', 'Skipping generator start with an empty queue', { sessionId: sessionDbId, source });
       return;
     }
+
+    const refusal = this.ownAccountRefusal(session);
+    if (refusal !== null) {
+      if (!session.generatorPromise) {
+        const discarded = this.sessionManager.discardBufferedWork(sessionDbId);
+        session.pendingAgentId = null;
+        session.pendingAgentType = null;
+        session.paidSendBudget = undefined;
+        if (this.ownAccountRefusalsLogged.get(sessionDbId) !== refusal) {
+          this.ownAccountRefusalsLogged.set(sessionDbId, refusal);
+          if (this.ownAccountRefusalsLogged.size > 2048) {
+            const oldest = this.ownAccountRefusalsLogged.keys().next().value;
+            if (oldest !== undefined) this.ownAccountRefusalsLogged.delete(oldest);
+          }
+          logger.warn('SESSION', `Not running the observer: ${refusal}. A session only uses its own account`, {
+            sessionId: sessionDbId, source, platformSource: session.platformSource, discarded,
+          });
+        }
+      }
+      return;
+    }
+    this.ownAccountRefusalsLogged.delete(sessionDbId);
 
     // The claiming variant: this path is about to SEND, so it must take the
     // single gateway re-probe rather than merely reading the clock.
@@ -814,6 +874,7 @@ export class SessionRoutes extends BaseRouteHandler {
     } = req.body;
     const platformSource = this.getPlatformSourceFromRequest(req);
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
+    noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
 
     const result = await ingestObservation({
       contentSessionId,
@@ -851,6 +912,7 @@ export class SessionRoutes extends BaseRouteHandler {
   private handleSummarizeByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId, last_assistant_message, agentId, observedModel, observedBilling, cwd } = req.body;
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
+    noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
     const outcome = await ingestSummarize({
       contentSessionId,
       platformSource: this.getPlatformSourceFromRequest(req),
@@ -894,6 +956,7 @@ export class SessionRoutes extends BaseRouteHandler {
   private handleSessionInitByClaudeId = this.wrapHandler(async (req: Request, res: Response): Promise<void> => {
     const { contentSessionId, observerModel, observerProvider } = req.body;
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
+    noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
 
     const rawPrompt = typeof req.body.prompt === 'string' ? req.body.prompt : undefined;
     const platformSource = this.getPlatformSourceFromRequest(req);

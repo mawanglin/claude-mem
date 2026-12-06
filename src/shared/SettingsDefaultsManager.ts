@@ -267,6 +267,7 @@ export interface SettingsDefaults {
   CLAUDE_MEM_DELIVERABLES_ENABLED: string;        // Stop hook copies the turn's deliverables into ~/.claude-mem/deliverables/<project>/ and My Work links them
   CLAUDE_MEM_PROVIDER: string;
   CLAUDE_MEM_PROVIDER_BY_SOURCE: string;          // JSON object mapping a platform source to a provider, e.g. {"codex":"codex"}; empty = off, global provider for every source
+  CLAUDE_MEM_OWN_ACCOUNT_ONLY: string;            // Fork (Cob): 'true' (default) = a Claude Code / Codex / Gemini CLI session runs its observer only on its own account; nothing stands in for it (src/shared/session-account.ts). 'false' = upstream dispatch and fallbacks
   CLAUDE_MEM_OBSERVER_ENABLED: string;
   CLAUDE_MEM_REVIEW_STACK_IMAGE_PREVIEWS: string;
   CLAUDE_MEM_MEDIA_CAPTURE_ENABLED: string;
@@ -609,6 +610,7 @@ export class SettingsDefaultsManager {
     // default stays 'claude'.
     CLAUDE_MEM_PROVIDER: 'claude',
     CLAUDE_MEM_PROVIDER_BY_SOURCE: '',
+    CLAUDE_MEM_OWN_ACCOUNT_ONLY: 'true',
     CLAUDE_MEM_OBSERVER_ENABLED: 'true',  // 'false' disables new observation and session-summary capture calls
     // Image capture is on: the viewer's "Keep images" switch turns it off.
     // No total local cap, by the owner's call (2026-11-05): each image is

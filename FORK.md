@@ -9,7 +9,7 @@
 用 `claude-switch` 同时开多个账号（work / sales / personal……）时，谁先把 worker 拉起来，就由谁替所有账号、甚至 Codex 会话付额度；
 这个账号额度用完，所有账号的记忆都跟着暂停。
 
-本 fork 的目标：**记忆仍汇集在同一个库，但每个会话用它自己所在的账号整理；Codex 会话用 Codex 自己的 ChatGPT 账号整理。**
+本 fork 的目标：**记忆仍汇集在同一个库，但每个会话只用它自己所在的账号整理；Codex 会话用它自己 `CODEX_HOME` 的 ChatGPT 账号整理；任何会话都不借用别的账号或别的应用。**
 
 ## 分支与版本规则
 
@@ -43,6 +43,41 @@ Codex 等客户端的 hook 环境里没有 `CLAUDE_CONFIG_DIR`，cob.1 会把它
 - 有 `CLAUDE_CONFIG_DIR` → 上报该目录；
 - 没有，但处在 Claude Code 的 hook 里（有 `CLAUDE_PROJECT_DIR`）→ 上报默认账号；
 - 都不是 → 不带请求头，worker 用全局账号（与上游一致）。
+
+### 每个会话只用自己的账号（`CLAUDE_MEM_OWN_ACCOUNT_ONLY`，默认开）
+
+起因（2026-12-05）：Codex 额度用完后，上游默认的额度备用（`CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER` 为空即 `claude`）把这个 Codex 会话转去用 Claude，
+而 Codex 会话没有自己的 Claude 账号，就借用了 worker 全局账号。worker 是 Codex 拉起来的，全局账号落到默认 `~/.claude`，那里的登录早已结束，
+于是 Codex 会话启动时提示 `The Claude Code login stored in this credential store has ended (loginEnded=tokens cleared)`。
+
+规则：**不管是同一个应用开了多个账号，还是多个应用同时在跑，每个会话只用捕获它的那个进程自己的账号**。
+自己的账号用不了（没登录、额度用完、登录结束），这个会话的观察就不跑，待处理的输入按生命周期约定丢弃；不借同应用的其他账号，也不借别的应用。
+
+| 应用 | 用什么 | 怎么认账号 |
+|---|---|---|
+| Claude Code | `claude` 观察者，只用会话自己 `CLAUDE_CONFIG_DIR` 里的登录 | 请求头 `x-claude-mem-claude-config-dir`（已有） |
+| Codex | `codex` 观察者，只用会话自己 `CODEX_HOME` 里的 ChatGPT 登录 | 新请求头 `x-claude-mem-codex-home`（只有 Codex 的 hook 发；默认 `~/.codex` 发空值）。`codexctl codex --account` 固定账号启动时会设 `CODEX_HOME`，一样能区分 |
+| Gemini CLI | 不跑观察者 | claude-mem 目前没有能用 Gemini CLI 自己登录的观察者（现有 Gemini provider 只认 API key，那不是会话自己的账号） |
+| 其他应用 | 不变，走原来的配置 | — |
+
+开启时被关掉的"借用"路径：
+
+| 位置 | 改动 |
+|---|---|
+| `src/shared/session-account.ts`（新） | 应用→观察者对照表、Codex 账号请求头与按会话记忆、`AsyncLocalStorage` 上下文、`inOwnAccountSession()`、开关 `ownAccountOnly()` |
+| `provider-dispatch.ts` | 这三类会话固定用自己的观察者，忽略 `CLAUDE_MEM_PROVIDER` / `CLAUDE_MEM_PROVIDER_BY_SOURCE`；会话内 `quotaFallbackTarget` 恒为空（不做额度备用） |
+| `claude-fallback-readiness.ts` | 会话内不用 `CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD` 的替补凭据 |
+| `EnvManager.ts` / `oauth-token.ts` | 会话内不用 `~/.claude-mem/.env` 的 key / token / 网关，也不用 worker 进程的 `CLAUDE_CODE_OAUTH_TOKEN`；会话账号优先于 `CLAUDE_MEM_CLAUDE_CONFIG_DIR` |
+| `SessionRoutes.ts` | 三个入口记下 Codex 账号；启动观察者前检查：会话没报账号、Codex 账号没登录、Gemini 会话 → 不启动并丢弃待处理输入（每个会话只记一次 WARN）；恢复轮询按会话账号判断冷却 |
+| `CodexProvider.ts` / `CodexAppServerClient.ts` | 每个 Codex 账号一个 app-server 池；`hasCodexChatGptLogin(home)` |
+| `quota-cooldown.ts` | `codex` 的额度冷却也按账号（`codex#<CODEX_HOME>`）分开 |
+| `oauth-token.ts` / `context.ts` | 登录失效标记按 Claude 账号分文件（`oauth-stale-<哈希>.marker`），只提示给该账号的 Claude Code 会话；旧的共享 `oauth-stale.marker` 会被删掉 |
+| `session-claude-profile.ts` / `worker-utils.ts` / `hook-command.ts` | hook 进程记下自己是哪个应用；非 Claude Code 的 hook 即使环境里有 `CLAUDE_CONFIG_DIR` 也不上报 Claude 账号 |
+
+关闭：`~/.claude-mem/settings.json` 设 `"CLAUDE_MEM_OWN_ACCOUNT_ONLY": "false"`（或同名环境变量），恢复上游的派发、额度备用和替补凭据。
+测试预加载（`tests/runner-preload.ts`）把它设为 `false`，上游测试照旧测上游行为；`tests/shared/session-account.test.ts` 打开它测本规则。
+
+不在会话里的后台任务（My Work 刷新、知识库等）仍用 worker 自己的账号，不受影响。
 
 ### 测试
 
@@ -110,7 +145,7 @@ git checkout main && git merge --ff-only upstream/main
 git checkout custom && git rebase main          # 解决冲突，重点看上面"代码改动"表里的文件
 # package.json 版本改为 <新上游版本>-cob.1
 bun install && npm run typecheck:root
-bun test tests/shared/session-claude-profile.test.ts tests/worker/quota-cooldown-profile.test.ts
+bun test tests/shared/session-claude-profile.test.ts tests/shared/session-account.test.ts tests/worker/quota-cooldown-profile.test.ts
 npm run build                                    # 已安装的客户端运行的是打包产物，必须构建
 git add -A && git commit
 for r in github_2008 gitea_local gitea_bird gitea_jdxb vscode_2008; do git push --force-with-lease $r custom; done
