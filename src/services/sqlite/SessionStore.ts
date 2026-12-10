@@ -7,6 +7,9 @@ import { historyContentId, isHistoryMemorySessionOf } from '../history-import/co
 import type { ProjectKeySource } from '../../utils/project-name.js';
 import type { ProjectExclusionCatalog } from '../../shared/project-list.js';
 import { projectReadKeys, projectScopeSql, scopedProjects } from './project-read-keys.js';
+import { promptSearchProjectScopeSql, searchProjectScopeSql, type SearchProjectScope } from './search-project-scope.js';
+import { VISIBLE_USER_PROMPT_SQL } from './user-prompt-visibility.js';
+import { projectToolErrorQualification, toolErrorMetadataSqlPredicate } from '../../shared/tool-error-qualification.js';
 import {
   TableColumnInfo,
   IndexInfo,
@@ -64,6 +67,7 @@ import { sessionFirstPrompt } from '../../shared/session-first-prompt.js';
 import { stripMemoryTags } from '../../utils/tag-stripping.js';
 import { applySqliteConnectionPragmas, assertSchemaWriterCompatible, claimSchemaWriter, LATEST_SCHEMA_VERSION } from './connection.js';
 import { streamRows } from './stream-rows.js';
+import { ensureObserverUsageSchema } from './observer-usage-store.js';
 import { ensureMediaSchema } from './media.js';
 import { OBSERVATIONS_FTS_TRIGGERS_SQL, SESSION_SUMMARIES_FTS_TRIGGERS_SQL } from './SessionSearch.js';
 import { ensureSyncRecoverySchema } from '../sync/SyncRecovery.js';
@@ -74,6 +78,7 @@ import {
   type CanonicalMutation,
 } from '../sync/CanonicalContent.js';
 import { CONCEPT_ARRAY_JSON_SQL } from './concept-array-sql.js';
+import { asMs } from '../telemetry/common.js';
 
 // A Telegram send normally completes in seconds. A five-minute lease absorbs
 // a slow request while allowing a later SessionEnd delivery to recover work
@@ -251,6 +256,12 @@ const DEDUP_SCHEMA_VERSION = 56;
 /** ACT-R reinforcement columns (v56 is the dedup tables above, v58 advisor_calls). */
 const REINFORCEMENT_SCHEMA_VERSION = 57;
 
+// The viewer feed can only display summaries with a matching owner.
+function summarySearchSource(viewerSearch: boolean | undefined): string {
+  const join = viewerSearch ? 'JOIN' : 'LEFT JOIN';
+  return `session_summaries ss ${join} sdk_sessions s ON s.memory_session_id = ss.memory_session_id`;
+}
+
 /**
  * A by-ids lookup's row limit: a positive integer, or undefined for no limit.
  * Callers can pass a raw query-string value, so it is coerced and checked here
@@ -371,6 +382,7 @@ export class SessionStore {
     this.ensureDeliverablesTable();
     this.ensureHookSpoolConsumedTable();
     this.ensureProjectRecencyIndexes();
+    this.ensureViewerDateIndexes();
     this.ensureSessionCatalogRecencyIndex();
     this.ensureMergedIntoProjectCoveringIndexes();
     this.ensureNativePromptIdentity();
@@ -379,6 +391,7 @@ export class SessionStore {
     this.ensurePrivatePromptTurnsTable();
     this.ensureHistoryReplayProjects();
     ensureMediaSchema(this.db);
+    ensureObserverUsageSchema(this.db, Date.now());
   }
 
   /**
@@ -1489,6 +1502,65 @@ export class SessionStore {
     `);
 
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(4, new Date().toISOString());
+    this.ensureObservationsTypeCheckRemoved();
+  }
+
+  /**
+   * v79: drop the legacy six-value CHECK on observations.type.
+   *
+   * Databases created by older releases still declare
+   * CHECK(type IN ('decision', ..., 'change')); CREATE TABLE IF NOT EXISTS
+   * cannot change them, and the parser now emits security_alert,
+   * security_note and sensitive. Rebuild the table from its live DDL minus
+   * the CHECK, copy every column, and recreate its indexes and triggers in one
+   * transaction, so no row, index or trigger is lost.
+   */
+  private ensureObservationsTypeCheckRemoved(): void {
+    if (this.db.query('SELECT 1 FROM schema_versions WHERE version = 79').get()) return;
+
+    const row = this.db
+      .query<{ sql: string }, []>("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'observations'")
+      .get();
+    const legacyCheck = /\s*CHECK\s*\(\s*type\s+IN\s*\([^)]*\)\s*\)/i;
+    if (!row?.sql || !legacyCheck.test(row.sql)) {
+      this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(79, new Date().toISOString());
+      return;
+    }
+
+    const newDdl = row.sql
+      .replace(/^CREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?["`\[]?observations["`\]]?/i, 'CREATE TABLE observations_new')
+      .replace(legacyCheck, '');
+    const columns = this.db.query('PRAGMA table_info(observations)').all() as { name: string }[];
+    const columnList = columns.map((column) => `"${column.name.replace(/"/g, '""')}"`).join(', ');
+    const dependentSql = this.db
+      .query<{ sql: string }, []>(
+        "SELECT sql FROM sqlite_master WHERE type IN ('index', 'trigger') AND tbl_name = 'observations' AND sql IS NOT NULL",
+      )
+      .all()
+      .map((entry) => entry.sql);
+
+    const foreignKeys = this.db.query('PRAGMA foreign_keys').get() as { foreign_keys: number };
+    this.db.run('PRAGMA foreign_keys = OFF');
+    try {
+      this.db.transaction(() => {
+        this.db.run(newDdl);
+        this.db.run(`INSERT INTO observations_new (${columnList}) SELECT ${columnList} FROM observations`);
+        // The copy records only surviving IDs, or zero when the table is empty.
+        this.db.run(`
+          UPDATE sqlite_sequence AS replacement SET seq = previous.seq
+          FROM sqlite_sequence AS previous
+          WHERE replacement.name = 'observations_new' AND previous.name = 'observations'
+            AND replacement.seq < previous.seq
+        `);
+        this.db.run('DROP TABLE observations');
+        this.db.run('ALTER TABLE observations_new RENAME TO observations');
+        for (const sql of dependentSql) this.db.run(sql);
+        this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(79, new Date().toISOString());
+      }).immediate();
+    } finally {
+      this.db.run(`PRAGMA foreign_keys = ${foreignKeys.foreign_keys ? 'ON' : 'OFF'}`);
+    }
+    logger.debug('DB', 'Removed legacy CHECK constraint from observations.type');
   }
 
   private ensureWorkerPortColumn(): void {
@@ -2294,6 +2366,14 @@ export class SessionStore {
     this.db.run('CREATE INDEX IF NOT EXISTS idx_summaries_project_nocase_recent ON session_summaries(project COLLATE NOCASE, created_at_epoch DESC)');
     this.db.run('CREATE INDEX IF NOT EXISTS idx_summaries_merged_into_nocase_recent ON session_summaries(merged_into_project COLLATE NOCASE, created_at_epoch DESC)');
     this.db.prepare('INSERT OR IGNORE INTO schema_versions (version, applied_at) VALUES (?, ?)').run(63, new Date().toISOString());
+  }
+
+  private ensureViewerDateIndexes(): void {
+    // Use the same expression as SessionSearch so SQLite can seek and page mixed-unit dates in order.
+    const epoch = asMs('created_at_epoch');
+    for (const table of ['observations', 'session_summaries', 'user_prompts']) {
+      this.db.run(`CREATE INDEX IF NOT EXISTS idx_${table}_created_ms ON ${table}(${epoch} DESC, id DESC)`);
+    }
   }
 
   // A project-filtered viewer catalog needs only its next page. Include both
@@ -3659,16 +3739,15 @@ export class SessionStore {
 
   getObservationsByIds(
     ids: number[],
-    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; projects?: string[]; platformSource?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[] } = {}
+    options: SearchProjectScope & { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; platformSource?: string; type?: string | string[]; concepts?: string | string[]; files?: string | string[]; hasToolError?: boolean; omitMetadata?: boolean } = {}
   ): ObservationSearchResult[] {
     if (ids.length === 0) return [];
 
-    const { orderBy = 'date_desc', platformSource, type, concepts, files } = options;
+    const { orderBy = 'date_desc', platformSource, type, concepts, files, hasToolError, omitMetadata } = options;
     const limit = positiveIntegerRowLimit(options.limit);
-    const projects = scopedProjects(options);
     const preserveIdOrder = orderBy === 'relevance';
     const direction = orderBy === 'date_asc' ? 'ASC' : 'DESC';
-    const orderClause = preserveIdOrder ? '' : `ORDER BY o.created_at_epoch ${direction}, o.id ${direction}`;
+    const orderClause = preserveIdOrder ? '' : `ORDER BY ${asMs('o.created_at_epoch')} ${direction}, o.id ${direction}`;
     const limitClause = limit && !preserveIdOrder ? 'LIMIT ?' : '';
 
     // Corpus builds can select more rows than SQLite permits bind parameters.
@@ -3676,8 +3755,8 @@ export class SessionStore {
     const params: any[] = [JSON.stringify(ids)];
     const additionalConditions: string[] = [];
 
-    if (projects.length > 0) {
-      const scope = projectScopeSql('o', projects, { includeMerged: true });
+    const scope = searchProjectScopeSql('o', options, { includeMerged: true });
+    if (scope) {
       additionalConditions.push(scope.sql);
       params.push(...scope.params);
     }
@@ -3728,6 +3807,10 @@ export class SessionStore {
       }
     }
 
+    if (hasToolError === true) {
+      additionalConditions.push(toolErrorMetadataSqlPredicate('o'));
+    }
+
     const whereClause = additionalConditions.length > 0
       ? `WHERE o.id IN (SELECT value FROM json_each(?)) AND ${additionalConditions.join(' AND ')}`
       : `WHERE o.id IN (SELECT value FROM json_each(?))`;
@@ -3742,7 +3825,14 @@ export class SessionStore {
       ${limitClause}
     `);
 
-    const rows = stmt.all(...params) as ObservationSearchResult[];
+    const rows: ObservationSearchResult[] = (stmt.all(...params) as Array<ObservationSearchResult & { metadata?: unknown }>).map(row => {
+      const qualification = projectToolErrorQualification(row.metadata);
+      if (omitMetadata) {
+        const { metadata, ...rest } = row;
+        return { ...rest, ...qualification };
+      }
+      return { ...row, ...qualification };
+    });
     if (!preserveIdOrder) return rows;
 
     const rowMap = new Map(rows.map(r => [r.id, r]));
@@ -5076,22 +5166,21 @@ export class SessionStore {
 
   getSessionSummariesByIds(
     ids: number[],
-    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; projects?: string[]; platformSource?: string } = {}
+    options: SearchProjectScope & { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; platformSource?: string } = {}
   ): SessionSummarySearchResult[] {
     if (ids.length === 0) return [];
 
     const { orderBy = 'date_desc', platformSource } = options;
     const limit = positiveIntegerRowLimit(options.limit);
-    const projects = scopedProjects(options);
     const preserveIdOrder = orderBy === 'relevance';
     const direction = orderBy === 'date_asc' ? 'ASC' : 'DESC';
-    const orderClause = preserveIdOrder ? '' : `ORDER BY ss.created_at_epoch ${direction}, ss.id ${direction}`;
+    const orderClause = preserveIdOrder ? '' : `ORDER BY ${asMs('ss.created_at_epoch')} ${direction}, ss.id ${direction}`;
     const limitClause = limit && !preserveIdOrder ? 'LIMIT ?' : '';
     const params: any[] = [JSON.stringify(ids)];
     const additionalConditions: string[] = [];
 
-    if (projects.length > 0) {
-      const scope = projectScopeSql('ss', projects, { includeMerged: true });
+    const scope = searchProjectScopeSql('ss', options, { includeMerged: true });
+    if (scope) {
       additionalConditions.push(scope.sql);
       params.push(...scope.params);
     }
@@ -5108,8 +5197,7 @@ export class SessionStore {
 
     const stmt = this.db.prepare(`
       SELECT ss.*
-      FROM session_summaries ss
-      LEFT JOIN sdk_sessions s ON s.memory_session_id = ss.memory_session_id
+      FROM ${summarySearchSource(options.viewerSearch)}
       WHERE ss.id IN (SELECT value FROM json_each(?)) ${additionalFilter}
       ${orderClause}
       ${limitClause}
@@ -5125,22 +5213,22 @@ export class SessionStore {
 
   getUserPromptsByIds(
     ids: number[],
-    options: { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; project?: string; projects?: string[]; platformSource?: string } = {}
+    options: SearchProjectScope & { orderBy?: 'date_desc' | 'date_asc' | 'relevance'; limit?: number; platformSource?: string } = {}
   ): UserPromptRecord[] {
     if (ids.length === 0) return [];
 
     const { orderBy = 'date_desc', platformSource } = options;
     const limit = positiveIntegerRowLimit(options.limit);
-    const projects = scopedProjects(options);
     const preserveIdOrder = orderBy === 'relevance';
     const direction = orderBy === 'date_asc' ? 'ASC' : 'DESC';
-    const orderClause = preserveIdOrder ? '' : `ORDER BY up.created_at_epoch ${direction}, up.id ${direction}`;
+    const orderClause = preserveIdOrder ? '' : `ORDER BY ${asMs('up.created_at_epoch')} ${direction}, up.id ${direction}`;
     const limitClause = limit && !preserveIdOrder ? 'LIMIT ?' : '';
     const params: any[] = [JSON.stringify(ids)];
     const additionalConditions: string[] = [];
+    if (options.viewerSearch) additionalConditions.push(VISIBLE_USER_PROMPT_SQL);
 
-    if (projects.length > 0) {
-      const scope = projectScopeSql('s', projects, { includeMerged: false });
+    const scope = promptSearchProjectScopeSql(this.db, options);
+    if (scope) {
       additionalConditions.push(scope.sql);
       params.push(...scope.params);
     }
@@ -5186,16 +5274,15 @@ export class SessionStore {
    */
   getSearchScopeRowIds(
     categories: { observations: boolean; sessions: boolean; prompts: boolean },
-    options: { project?: string; projects?: string[]; platformSource?: string },
+    options: SearchProjectScope & { platformSource?: string },
     maxIds: number
   ): number[] | null {
-    const projects = scopedProjects(options);
     const platformSource = options.platformSource ? normalizePlatformSource(options.platformSource) : undefined;
     const sources = [
       categories.observations && { alias: 'o', includeMerged: true,
         from: 'SELECT o.id FROM observations o LEFT JOIN sdk_sessions s ON s.memory_session_id = o.memory_session_id' },
       categories.sessions && { alias: 'ss', includeMerged: true,
-        from: 'SELECT ss.id FROM session_summaries ss LEFT JOIN sdk_sessions s ON s.memory_session_id = ss.memory_session_id' },
+        from: `SELECT ss.id FROM ${summarySearchSource(options.viewerSearch)}` },
       categories.prompts && { alias: 's', includeMerged: false,
         from: 'SELECT up.id FROM user_prompts up JOIN sdk_sessions s ON up.session_db_id = s.id' },
     ].filter((source): source is { alias: string; includeMerged: boolean; from: string } => !!source);
@@ -5204,8 +5291,10 @@ export class SessionStore {
     for (const source of sources) {
       const conditions: string[] = [];
       const params: Array<string | number> = [];
-      if (projects.length > 0) {
-        const scope = projectScopeSql(source.alias, projects, { includeMerged: source.includeMerged });
+      const scope = source.includeMerged
+        ? searchProjectScopeSql(source.alias, options, { includeMerged: true })
+        : promptSearchProjectScopeSql(this.db, options);
+      if (scope) {
         conditions.push(scope.sql);
         params.push(...scope.params);
       }

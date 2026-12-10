@@ -60,10 +60,11 @@ import {
   isObserverQuotaCooldownActive,
   isQuotaFailure,
   isQuotaGuardPause,
+  readWorkerStartedAtMs,
   renderObserverHealthWarning,
   renderObserverQuotaCooldownNotice,
 } from '../../shared/observer-health.js';
-import { cooldownAppliesToCurrentAccount } from '../../shared/quota-cooldown.js';
+import { cooldownAppliesToCurrentAccount, isOtherActiveSessionScopeHold } from '../../shared/quota-cooldown.js';
 import { readSyncHealth, renderSyncHealthWarning } from '../../shared/sync-health.js';
 import { resolveRuntimeContext, type ServerRuntimeContext } from '../hooks/runtime-selector.js';
 import { fetchServerContextRows, type ServerContextRows } from './ServerContextRows.js';
@@ -327,7 +328,11 @@ export function observerHealthWarning(forHuman: boolean = false): string {
   const mirrored = health?.quotaCooldown;
   const cooldown = mirrored?.notice
     ? { ...mirrored, notice: { ...mirrored.notice, holds: mirrored.notice.holds.filter(hold =>
-      cooldownAppliesToCurrentAccount({ provider: hold.provider, profile: hold.profile ?? mirrored.profile })) } }
+      cooldownAppliesToCurrentAccount({
+        provider: hold.provider,
+        profile: hold.profile ?? mirrored.profile,
+        scope: hold.scope ?? mirrored.scope,
+      })) } }
     : mirrored;
   let notice: string | null = null;
   if (health && isObserverQuotaCooldownActive(health) && cooldown
@@ -335,7 +340,14 @@ export function observerHealthWarning(forHuman: boolean = false): string {
     && (!isObserverUnhealthy(health) || (cooldown.notice && (isQuotaFailure(health) || isQuotaGuardPause(health))))) {
     notice = renderObserverQuotaCooldownNotice({ ...health, quotaCooldown: cooldown });
   } else if (isObserverUnhealthy(health)) {
-    notice = renderObserverHealthWarning(health);
+    notice = renderObserverHealthWarning(health, Date.now(), readWorkerStartedAtMs());
+  }
+  const sessionScopedHoldCount = (mirrored?.sessionScopedHolds ?? [])
+    .filter((h) => h.until > Date.now() && isOtherActiveSessionScopeHold(h))
+    .length;
+  if (sessionScopedHoldCount > 0) {
+    const infoLine = `ℹ Observer: ${sessionScopedHoldCount} session model scope(s) currently in quota cooldown (other models continue normally).`;
+    notice = notice ? `${notice}\n${infoLine}` : infoLine;
   }
   // Cloud sync health rides the same slot: a paused (401/403) or long-failing
   // sync is the other outage users otherwise discover only by missing memories.

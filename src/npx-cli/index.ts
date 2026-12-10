@@ -10,6 +10,7 @@ import { parseArgs, styleText } from 'node:util';
 import { readPluginVersion } from './utils/paths.js';
 import type { InstallOptions } from './commands/install.js';
 import { resolveInstallerProviderChoice } from './installer-provider-choice.js';
+import { parseWebRef } from './install/web-ref.js';
 import { SETUP_MODES, type SetupMode } from '../shared/setup-install.js';
 import { captureCliEvent } from '../services/telemetry/cli-telemetry.js';
 import { cliCommandFeature } from '../services/telemetry/usage.js';
@@ -75,6 +76,7 @@ ${styleText('bold', 'Runtime Commands')} (requires Bun, delegates to installed p
   ${styleText('cyan', 'npx claude-mem backup run|status|list')}   Manage local DB snapshots
   ${styleText('cyan', 'npx claude-mem restore <file>')}       Restore the DB from a snapshot
   ${styleText('cyan', 'npx claude-mem import chats --workspace | <file or folder> [--apply]')}    Preview or replay the last 30 days of chat history into dated observations
+  ${styleText('cyan', 'npx claude-mem work-state recover --from opencode [--apply]')}   Preview or recover lost work_state_write entries from a host SQLite DB
   ${styleText('cyan', 'npx claude-mem import --from mem0 --source-account <label> --user <id> --project <name>')}   Import Mem0 memories (MEM0_API_KEY)
   ${styleText('cyan', 'npx claude-mem import --from supermemory --source-account <label> --namespace <id> --project <name>')}   Import Supermemory memories (SUPERMEMORY_API_KEY); add --documents for source text, --platform <host> for a host other than Claude Code, or --dry-run to preview
   ${styleText('cyan', 'npx claude-mem transcript watch')}     Start transcript watcher
@@ -88,8 +90,10 @@ ${styleText('bold', 'Runtime Commands')} (requires Bun, delegates to installed p
   ${styleText('cyan', 'npx claude-mem imessage mac chats')}   List the chats on this Mac; the Claude-Mem Messages app picks which ones to observe
   ${styleText('cyan', 'npx claude-mem aider install|status|uninstall|sync')}   Manage Aider file-based context
   ${styleText('cyan', 'npx claude-mem gemini install|status|uninstall')}   Manage Gemini CLI capture hooks
+  ${styleText('cyan', 'npx claude-mem devin connect')}      Connect a Devin cloud organization and its Bots
   ${styleText('cyan', 'npx claude-mem devin install|status|uninstall')}   Manage Devin CLI / Devin Desktop hooks + MCP
   ${styleText('cyan', 'npx claude-mem zcode install|status|uninstall')}   Manage ZCode hooks + MCP
+  ${styleText('cyan', 'npx claude-mem kiro install|status|uninstall')}   Manage Kiro IDE hooks + MCP
   ${styleText('cyan', 'npx claude-mem mcode install|status|uninstall')}   Manage MiniMax Code hooks + MCP
   ${styleText('cyan', 'npx claude-mem muse-code install|status|uninstall')}   Manage Muse Code hooks + MCP
   ${styleText('cyan', 'npx claude-mem atomcode install|status|uninstall')}   Manage AtomCode hooks + MCP
@@ -112,7 +116,7 @@ ${styleText('bold', 'Claude Code Hooks')}:
 ${styleText('bold', 'Agent IDs')} (for --ide):
   claude-code, cursor, grok-bot, opencode, openclaw, omp, hermes, pi, dsh,
   windsurf, codex-cli, t3code (aliases: t3, t3-code), kimi, devin, copilot-cli, copilot-vscode, antigravity, goose,
-  roo-code, warp, zed, zcode, mcode, muse-code, atomcode
+  roo-code, warp, zed, zcode, kiro, mcode, muse-code, atomcode
 `);
 }
 
@@ -127,6 +131,7 @@ function parseInstallOptions(argv: string[]): InstallOptions {
       setup: { type: 'string' },
       'server-url': { type: 'string' },
       'dsh-profile': { type: 'string' },
+      ref: { type: 'string' },
       'no-auto-start': { type: 'boolean' },
       'disable-auto-memory': { type: 'boolean' },
     },
@@ -179,6 +184,7 @@ function parseInstallOptions(argv: string[]): InstallOptions {
     setup: setup as InstallOptions['setup'],
     serverUrl: flag('server-url'),
     dshProfile: flag('dsh-profile'),
+    webRef: parseWebRef(flag('ref')),
   };
 }
 
@@ -188,9 +194,9 @@ function parseInstallOptions(argv: string[]): InstallOptions {
 const HELP_AWARE_COMMANDS = new Set([
   '', 'install', 'update', 'upgrade', 'uninstall', 'remove', 'repair', 'prune',
   'start', 'stop', 'restart', 'status', 'doctor', 'mcp', 'hook',
-  'adopt', 'cleanup',
+  'adopt', 'cleanup', 'work-state',
   'memory', 'import', 'telemetry', 'project', 'backup', 'restore', 'server', 'worker', 'transcript',
-  'gemini', 'kimi', 'hermes', 'imessage', 'aider', 'devin', 'zcode', 'mcode', 'muse-code', 'atomcode', 'antigravity-cli', 'pi', 't3code', 't3-code', 't3', 'grok',
+  'gemini', 'kimi', 'hermes', 'imessage', 'aider', 'devin', 'zcode', 'kiro', 'mcode', 'muse-code', 'atomcode', 'antigravity-cli', 'pi', 't3code', 't3-code', 't3', 'grok',
 ]);
 
 async function main(): Promise<void> {
@@ -214,6 +220,11 @@ async function main(): Promise<void> {
 async function runCommand(): Promise<void> {
   // `uninstall --help` must show help, not run the uninstall.
   if (HELP_AWARE_COMMANDS.has(command) && args.slice(1).some((arg) => arg === '--help' || arg === '-h')) {
+    if (command === 'devin' && args[1]?.toLowerCase() === 'connect') {
+      const { DEVIN_CONNECT_HELP } = await import('./commands/devin-connect.js');
+      console.log(DEVIN_CONNECT_HELP);
+      return;
+    }
     printHelp();
     return;
   }
@@ -227,6 +238,18 @@ async function runCommand(): Promise<void> {
     case 'sync': {
       const { runSyncCommand } = await import('./commands/sync-setup.js');
       process.exitCode = await runSyncCommand(args.slice(1));
+      break;
+    }
+    case 'work-state': {
+      const subCommand = args[1]?.toLowerCase();
+      if (subCommand === 'recover') {
+        const { runWorkStateRecoverCommand } = await import('./commands/runtime.js');
+        runWorkStateRecoverCommand(args.slice(2));
+      } else {
+        console.error(styleText('red', `Unknown work-state subcommand: ${subCommand ?? '(none)'}`));
+        console.error(`Usage: npx claude-mem work-state recover --from opencode [--apply]`);
+        process.exit(1);
+      }
       break;
     }
     case 'import': {
@@ -395,12 +418,21 @@ async function runCommand(): Promise<void> {
       break;
     }
     case 'devin': {
+      if (args[1]?.toLowerCase() === 'connect') {
+        const { runDevinConnect } = await import('./commands/devin-connect.js');
+        process.exitCode = await runDevinConnect(args.slice(2));
+        break;
+      }
       const { handleDevinCommand } = await import('../services/integrations/DevinHooksInstaller.js');
       process.exit(await handleDevinCommand(args[1]?.toLowerCase(), args.slice(2)));
     }
     case 'zcode': {
       const { handleZCodeCommand } = await import('../services/integrations/ZCodeHooksInstaller.js');
       process.exit(await handleZCodeCommand(args[1]?.toLowerCase(), args.slice(2)));
+    }
+    case 'kiro': {
+      const { handleKiroCommand } = await import('../services/integrations/KiroHooksInstaller.js');
+      process.exit(await handleKiroCommand(args[1]?.toLowerCase(), args.slice(2)));
     }
     case 'mcode': {
       const { handleMCodeCommand } = await import('../services/integrations/MCodeHooksInstaller.js');
@@ -495,6 +527,19 @@ async function runCommand(): Promise<void> {
       } else {
         console.error(styleText('red', `Unknown memory subcommand: ${subCommand ?? '(none)'}`));
         console.error(`Usage: npx claude-mem memory ingest [--source <dir> | --all] [--dry-run] [--require-cwd]`);
+        process.exit(1);
+      }
+      break;
+    }
+
+    case 'observer': {
+      const subCommand = args[1]?.toLowerCase();
+      if (subCommand === 'gaps' || subCommand === 'recover') {
+        const { runObserverSubcommand } = await import('./commands/runtime.js');
+        runObserverSubcommand(subCommand, args.slice(2));
+      } else {
+        console.error(styleText('red', `Unknown observer subcommand: ${subCommand ?? '(none)'}`));
+        console.error(`Usage: npx claude-mem observer <gaps|recover> ...`);
         process.exit(1);
       }
       break;

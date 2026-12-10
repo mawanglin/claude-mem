@@ -328,13 +328,18 @@ const sessionInit = {
       }
       // The prompt always goes through. Once an outage has tripped the
       // fail-loud latch, tell the user once per session: UserPromptSubmit is
-      // synchronous, so its systemMessage is shown to them.
+      // synchronous, so its systemMessage is shown to them. The agent gets the
+      // same notice as context, because when it says to restart, the agent
+      // is the one that restarts.
       const outageNotice = await dependencies.consumeWorkerOutageNotice(sessionId);
       return {
         continue: true,
         suppressOutput: true,
         exitCode: HOOK_EXIT_CODES.SUCCESS,
-        ...(outageNotice ? { systemMessage: outageNotice } : {}),
+        ...(outageNotice ? {
+          systemMessage: outageNotice,
+          hookSpecificOutput: { hookEventName: 'UserPromptSubmit', additionalContext: outageNotice },
+        } : {}),
       };
     }
 
@@ -375,13 +380,16 @@ const sessionInit = {
           remainingMs: semanticTimeoutMs,
         });
       } else {
+        const semanticOptions = workerSessionInitOptions(platformSource, semanticTimeoutMs);
+        // Relative, so a remote worker applies it on its own clock.
+        const budgetMs = semanticOptions.timeoutMs ?? semanticTimeoutMs;
         const semanticResult = await dependencies.executeWithWorkerFallback<SemanticContextResponse>(
           '/api/context/semantic',
           'POST',
           // Every key this checkout reads, so memory it stored before a re-key
           // (slug, environment, marker) is found too (gate P2-5).
-          { q: prompt, project, projects: projectContext.allProjects, limit, format: settings.CLAUDE_MEM_SEMANTIC_INJECT_FORMAT, platformSource },
-          workerSessionInitOptions(platformSource, semanticTimeoutMs),
+          { q: prompt, project, projects: projectContext.allProjects, limit, format: settings.CLAUDE_MEM_SEMANTIC_INJECT_FORMAT, platformSource, budgetMs },
+          semanticOptions,
         );
         if (!dependencies.isWorkerFallback(semanticResult) && semanticResult?.context) {
           logger.debug('HOOK', `Semantic injection: ${semanticResult.count} observations for prompt`, { sessionId: sessionDbId, count: semanticResult.count });

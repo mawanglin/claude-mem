@@ -20,6 +20,7 @@ import { AppError } from '../../server/ErrorHandler.js';
 import { logger } from '../../../utils/logger.js';
 import { normalizePlatformSource } from '../../../shared/platform-source.js';
 import { fuseByReciprocalRank } from '../../../shared/reciprocal-rank-fusion.js';
+import { epochMs } from '../../../shared/epoch-ms.js';
 
 interface NormalizedParams extends StrategySearchOptions {
   concepts?: string[];
@@ -43,6 +44,7 @@ interface SearchRequestInput {
   obsType?: unknown;
   concepts?: unknown;
   files?: unknown;
+  hasToolError?: unknown;
 }
 
 function isPresent(value: unknown): boolean {
@@ -61,6 +63,7 @@ function isPresent(value: unknown): boolean {
 export function assertSearchHasQueryOrFilter(input: SearchRequestInput): void {
   const hasDateRange = !!input.dateRange && (isPresent(input.dateRange.start) || isPresent(input.dateRange.end));
   const hasFilter = hasDateRange
+    || input.hasToolError === true
     || [input.project, input.platformSource, input.obsType, input.concepts, input.files].some(isPresent);
   if (!isPresent(input.query) && !hasFilter) {
     throw new AppError('Either query or filters required for search', 400, 'INVALID_SEARCH_REQUEST');
@@ -101,9 +104,9 @@ export class SearchOrchestrator {
   }
 
   /** Shared semantic candidate selection; callers retain their own fallback/formatting. */
-  async searchChroma(options: StrategySearchOptions): Promise<StrategySearchResult> {
+  async searchChroma(options: StrategySearchOptions, deadlineMs?: number): Promise<StrategySearchResult> {
     if (!this.chromaStrategy) throw new Error('Chroma is not configured');
-    return await this.chromaStrategy.search(options);
+    return await this.chromaStrategy.search(options, deadlineMs);
   }
 
   private async executeWithFallback(
@@ -130,6 +133,7 @@ export class SearchOrchestrator {
         chromaResult = await this.searchChroma({
           ...candidateOptions,
           keepCandidateWindow: options.orderBy === 'relevance',
+          fixedCandidateWindow: options.orderBy === 'relevance',
         });
       } catch (error) {
         const errorObj = error instanceof Error ? error : new Error(String(error));
@@ -140,7 +144,7 @@ export class SearchOrchestrator {
       }
       const pageOptions = { ...sqliteOptions, offset: 0, limit: offset + limit };
       const supplemented = options.orderBy === 'relevance'
-        ? await this.fuseWithKeywordMatches(pageOptions, chromaResult)
+        ? await this.fuseWithKeywordMatches(pageOptions, chromaResult, { fixedKeywordWindow: true })
         : await this.supplementEmptyCategories(pageOptions, chromaResult);
       return {
         ...supplemented,
@@ -182,8 +186,8 @@ export class SearchOrchestrator {
   async fuseWithKeywordMatches(
     options: StrategySearchOptions,
     chromaResult: StrategySearchResult,
-    { keywordRecencyWindow = false, keepSemanticWindow = false }:
-      { keywordRecencyWindow?: boolean; keepSemanticWindow?: boolean } = {}
+    { keywordRecencyWindow = false, keepSemanticWindow = false, fixedKeywordWindow = false }:
+      { keywordRecencyWindow?: boolean; keepSemanticWindow?: boolean; fixedKeywordWindow?: boolean } = {}
   ): Promise<StrategySearchResult> {
     const limit = Number(options.limit ?? SEARCH_CONSTANTS.DEFAULT_LIMIT);
     const dateRange = keywordRecencyWindow && !options.dateRange
@@ -196,20 +200,36 @@ export class SearchOrchestrator {
 
     const semantic = chromaResult.results;
     const fuse = <T extends { id: number; created_at_epoch: number }>(
-      category: SearchCategory, semanticRows: T[], keywordRows: T[]
-    ): T[] => isCategoryRequested(options.searchType, category)
-      ? fuseByReciprocalRank([semanticRows, keywordRows])
-        .slice(0, keepSemanticWindow ? Math.max(limit, semanticRows.length) : limit)
-      : semanticRows;
+      category: SearchCategory, semanticRows: T[], keywordRows: T[], continuation: T[] = []
+    ): T[] => {
+      if (!isCategoryRequested(options.searchType, category)) return semanticRows;
+      const end = keepSemanticWindow ? Math.max(limit, semanticRows.length) : limit;
+      if (!fixedKeywordWindow) return fuseByReciprocalRank([semanticRows, keywordRows]).slice(0, end);
+
+      // Freeze the ranks that vote in the fusion. Additional keyword rows can
+      // extend the result without promoting any previous result across a page boundary.
+      const window = SEARCH_CONSTANTS.KEYWORD_LEG_CANDIDATES;
+      const ranked = fuseByReciprocalRank([semanticRows, keywordRows.slice(0, window)]);
+      const seen = new Set<number>();
+      // Read at least `end` keyword rows above. Until that leg is exhausted,
+      // its union with the ranked prefix already fills the page, so semantic
+      // continuation cannot precede keyword rows discovered by a later page.
+      return [...ranked, ...keywordRows.slice(window), ...continuation].filter(row => {
+        if (seen.has(row.id)) return false;
+        seen.add(row.id);
+        return true;
+      }).slice(0, end);
+    };
     const results: SearchResults = {
-      observations: fuse('observations', semantic.observations, keyword.results.observations),
-      sessions: fuse('sessions', semantic.sessions, keyword.results.sessions),
-      prompts: fuse('prompts', semantic.prompts, keyword.results.prompts),
+      observations: fuse('observations', semantic.observations, keyword.results.observations, chromaResult.semanticContinuation?.observations),
+      sessions: fuse('sessions', semantic.sessions, keyword.results.sessions, chromaResult.semanticContinuation?.sessions),
+      prompts: fuse('prompts', semantic.prompts, keyword.results.prompts, chromaResult.semanticContinuation?.prompts),
     };
 
     const requested = SEARCH_CATEGORIES.filter(category => isCategoryRequested(options.searchType, category));
     const keywordRows = requested.some(category => keyword.results[category].length > 0);
-    const semanticRows = requested.some(category => semantic[category].length > 0);
+    const semanticRows = requested.some(category => semantic[category].length > 0
+      || (chromaResult.semanticContinuation?.[category].length ?? 0) > 0);
     return {
       results,
       usedChroma: true,
@@ -236,6 +256,7 @@ export class SearchOrchestrator {
     const requestedCategories = SEARCH_CATEGORIES
       .filter(category => isCategoryRequested(options.searchType, category));
     const limit = Number(options.limit ?? SEARCH_CONSTANTS.DEFAULT_LIMIT);
+    const readEpoch = options.viewerSearch ? epochMs : (epoch: number) => epoch;
     const emptyCategories = requestedCategories
       .filter(category => chromaResult.results[category].length === 0);
     const refillCategories = requestedCategories.filter(category =>
@@ -275,9 +296,10 @@ export class SearchOrchestrator {
             seen.add(row.id);
             return true;
           })];
-          if (options.orderBy === 'date_asc' || options.orderBy === 'date_desc') rows.sort((a, b) => options.orderBy === 'date_asc'
-            ? a.created_at_epoch - b.created_at_epoch || a.id - b.id
-            : b.created_at_epoch - a.created_at_epoch || b.id - a.id);
+          const orderBy = options.orderBy ?? 'date_desc';
+          if (orderBy === 'date_asc' || orderBy === 'date_desc') rows.sort((a, b) => orderBy === 'date_asc'
+            ? readEpoch(a.created_at_epoch) - readEpoch(b.created_at_epoch) || a.id - b.id
+            : readEpoch(b.created_at_epoch) - readEpoch(a.created_at_epoch) || b.id - a.id);
           // Each category owns a separate SQLite ID space.
           copyCategory(mergedResults, { ...mergedResults, [category]: rows.slice(0, limit) }, category);
         }
@@ -358,6 +380,12 @@ export class SearchOrchestrator {
       normalized.isFolder = true;
     } else if (normalized.isFolder === 'false') {
       normalized.isFolder = false;
+    }
+
+    if (normalized.hasToolError === true || normalized.hasToolError === 'true') {
+      normalized.hasToolError = true;
+    } else {
+      delete normalized.hasToolError;
     }
 
     const rawPlatformSource = normalized.platformSource ?? normalized.platform_source;

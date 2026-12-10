@@ -101,8 +101,11 @@ export async function exportMemories(query: string, outputFile: string, project?
 
   const params = new URLSearchParams({
     query,
-    // Filter-only reads already propagate errors. Keyword reads need the worker's strict export format.
-    format: query ? 'export' : 'json',
+    // The explicit export format preserves observation metadata (media refs,
+    // line anchors, provenance) for an export/import round-trip; raw tool-error
+    // messages are stripped before serialization. Interactive JSON search omits
+    // metadata on purpose.
+    format: 'export',
     limit: '999999',
     // Exports include saved history, independent of interactive search recency.
     // The explicit range also permits the documented empty-query full export.
@@ -116,8 +119,9 @@ export async function exportMemories(query: string, outputFile: string, project?
     return response.json();
   });
   // Older workers answer unknown formats with a text result, even when the read failed.
-  if (query && !Array.isArray(searchData?.observations)) {
-    throw new Error('Failed to search: expected structured keyword export results. Update the worker and retry.');
+  // Full-history requests use the export format too, so they need the same response check.
+  if (!Array.isArray(searchData?.observations)) {
+    throw new Error('Failed to search: expected structured export results. Update the worker and retry.');
   }
 
   const observations: ObservationRecord[] = searchData.observations || [];

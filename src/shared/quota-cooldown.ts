@@ -37,15 +37,17 @@
  */
 
 import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'fs';
-import { randomUUID } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { dirname, join, resolve } from 'path';
 import { paths } from './paths.js';
 import { logger } from '../utils/logger.js';
 import { resolveConfigDirProfileKey } from './EnvManager.js';
+import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
 import { currentSessionCodexHome, defaultCodexHome, ownAccountOnly } from './session-account.js';
 import {
   clearObserverQuotaCooldown,
   recordObserverQuotaCooldown,
+  scrubErrorMessage,
   type ObserverQuotaCooldown,
   type ObserverQuotaNoticeContext,
   type ObserverQuotaReason,
@@ -57,6 +59,26 @@ export type QuotaProvider = 'claude' | 'gemini' | 'openrouter' | 'codex' | 'open
 export type ClaudeCredential = 'api-key' | 'subscription';
 
 export const QUOTA_COOLDOWN_FILENAME = 'quota-cooldown.json';
+// Bounds quota-cooldown.json and the per-provider scan on every admission. An
+// active scoped hold is never evicted: past this many, a new hold is armed
+// provider-wide instead, which withholds every scope (fails closed).
+export const MAX_SCOPED_COOLDOWNS_PER_PROVIDER = 8;
+
+export interface ProviderScopeContext {
+  sessionModel?: string;
+  sessionProvider?: string;
+  hostCwd?: string;
+}
+
+export interface ResolvedProviderScope {
+  scope: string;
+  endpointScope?: string;
+}
+
+export type ProviderScopeResolver = (
+  provider: QuotaProvider,
+  ctx?: ProviderScopeContext,
+) => ResolvedProviderScope | undefined;
 
 /**
  * The persisted half of a breaker: the armed window only. Never the claim.
@@ -66,6 +88,8 @@ interface PersistedQuotaCooldown {
   message: string;
   window?: string;
   profile?: string;
+  scope?: string;
+  endpointScope?: string;
   armedAtMs: number;
   cause?: 'auth';
   auth?: ClaudeCredential;
@@ -95,26 +119,73 @@ export function setClaudeProfileResolverForTesting(resolver: (() => string) | nu
   resolveClaudeProfile = resolver ?? resolveConfigDirProfileKey;
 }
 
-/**
- * Whether a cooldown withholds requests from the account selected now. A
- * 'claude' cooldown, a spent allowance or a refused credential alike, belongs
- * to the config-dir profile its generator was spawned under, so it says
- * nothing about any other account, including one selected since (or a breaker
- * armed before they carried one). Other providers have one account.
- *
- * Every reader that decides whether requests wait goes through this one
- * predicate: admission (tryAdmitQuotaProbe), the resume sweep's pacing
- * (isQuotaCooldownActive, SessionRoutes.resumePendingSessions) and the
- * SessionStart pause notice, which reads the cooldown mirrored into
- * observer-health.json with its profile. A reader that skipped it held a
- * switched-to account's backlog behind the old account's breaker and told it
- * capture was paused.
- */
-export function cooldownAppliesToCurrentAccount(cooldown: { provider: string; profile?: string }): boolean {
-  const account = currentAccountProfile(cooldown.provider);
-  return account === undefined || cooldown.profile === account;
+let defaultProviderScopeResolver: ProviderScopeResolver | null = null;
+let testingProviderScopeResolver: ProviderScopeResolver | null | undefined = undefined;
+
+function activeProviderScopeResolver(): ProviderScopeResolver | null {
+  return testingProviderScopeResolver !== undefined ? testingProviderScopeResolver : defaultProviderScopeResolver;
 }
 
+export function setProviderScopeResolver(resolver: ProviderScopeResolver | null): void {
+  defaultProviderScopeResolver = resolver;
+}
+
+export function setProviderScopeResolverForTesting(resolver: ProviderScopeResolver | null): void {
+  testingProviderScopeResolver = resolver === null ? undefined : resolver;
+}
+
+export function normalizeEndpointForScope(rawUrl: string | undefined): string {
+  const trimmed = rawUrl?.trim();
+  if (!trimmed) return 'unknown';
+  try {
+    const parsed = new URL(trimmed);
+    const pathname = parsed.pathname.replace(/\/+$/, '');
+    return `${parsed.protocol.toLowerCase()}//${parsed.host.toLowerCase()}${pathname}`;
+  } catch (err) {
+    logger.debug('SESSION', 'Failed to parse endpoint URL for cooldown scope', { hasUrl: true }, err as Error);
+    return 'unknown';
+  }
+}
+
+export function hashCooldownScope(rawScope: string): string {
+  return createHash('sha256').update(rawScope).digest('hex').slice(0, 16);
+}
+
+export function sanitizeCooldownMessage(raw: string): string {
+  const input = typeof raw === 'string' ? raw : String(raw ?? '');
+  const redactedUrls = input.replace(/https?:\/\/[^\s"'<>]+/gi, (match) => {
+    try {
+      const parsed = new URL(match);
+      return `${parsed.origin}/…`;
+    } catch (err) {
+      logger.debug('SESSION', 'Failed to parse URL while sanitizing cooldown message', {}, err as Error);
+      return '[url]';
+    }
+  });
+  return scrubErrorMessage(redactedUrls);
+}
+
+function isScopedProvider(provider: QuotaProvider): boolean {
+  return provider !== 'claude' && provider !== 'cmem-gateway';
+}
+
+function storageKeyFor(provider: QuotaProvider, scope?: string, profile?: string): string {
+  if (isScopedProvider(provider) && scope) {
+    return `${provider}::${scope}`;
+  }
+  return accountBaseKey(provider, profile);
+}
+
+function resolveProviderScope(provider: QuotaProvider, ctx?: ProviderScopeContext): ResolvedProviderScope | undefined {
+  if (!isScopedProvider(provider)) return undefined;
+  return activeProviderScopeResolver()?.(provider, ctx);
+}
+
+/**
+ * An endpoint-wide hold: a refused credential belongs to the endpoint, not to
+ * one model on it, so recordAuthCooldown stores it with `scope` set to the
+ * endpoint-only hash. A model switch on the same endpoint stays held.
+ */
 /**
  * Fork (Cob): the account that `provider` requests bill right now, for the
  * providers that have several on one machine. 'claude': the config-dir
@@ -126,6 +197,94 @@ function currentAccountProfile(provider: QuotaProvider | string): string | undef
   if (provider === 'claude') return resolveClaudeProfile();
   if (provider === 'codex' && ownAccountOnly()) return currentSessionCodexHome() ?? resolve(process.env.CODEX_HOME || defaultCodexHome());
   return undefined;
+}
+
+function accountBaseKey(provider: QuotaProvider | string, profile?: string): string {
+  const account = profile ?? currentAccountProfile(provider);
+  return account === undefined ? provider : `${provider}#${account}`;
+}
+
+function isEndpointWideHold(state: { scope?: string; endpointScope?: string }): boolean {
+  return state.scope !== undefined && state.scope === state.endpointScope;
+}
+
+function lookupCooldown(provider: QuotaProvider, scopeContext?: ProviderScopeContext): QuotaCooldownState | undefined {
+  if (!isScopedProvider(provider)) return cooldowns.get(accountBaseKey(provider));
+  const resolved = resolveProviderScope(provider, scopeContext);
+  if (resolved?.scope) {
+    const scoped = cooldowns.get(`${provider}::${resolved.scope}`);
+    if (scoped) return scoped;
+  }
+  if (resolved?.endpointScope) {
+    const endpointWide = cooldowns.get(`${provider}::${resolved.endpointScope}`);
+    if (endpointWide) return endpointWide;
+  }
+  return cooldowns.get(accountBaseKey(provider));
+}
+
+/** Whether a stored hold still withholds requests: inside its window, or holding a live probe claim. */
+function isHoldActive(state: QuotaCooldownState, nowMs: number): boolean {
+  if (nowMs - state.armedAtMs < resolveQuotaCooldownMs(state.window)) return true;
+  const inFlight = state.probeInFlightSinceMs;
+  return inFlight !== null && nowMs - inFlight < QUOTA_PROBE_STALE_MS;
+}
+
+/**
+ * Make room for a new scoped hold under `newKey`. Expired scoped holds are
+ * dropped first; an active one never is. Returns false when every slot still
+ * holds an active hold, so the caller arms the new hold provider-wide.
+ */
+function roomForScopedCooldown(provider: QuotaProvider, newKey: string, nowMs: number): boolean {
+  if (cooldowns.has(newKey)) return true;
+  let scopedCount = 0;
+  for (const [key, value] of [...cooldowns.entries()]) {
+    if (value.provider !== provider || !value.scope) continue;
+    if (!isHoldActive(value, nowMs)) {
+      cooldowns.delete(key);
+      continue;
+    }
+    scopedCount += 1;
+  }
+  return scopedCount < MAX_SCOPED_COOLDOWNS_PER_PROVIDER;
+}
+
+export function cooldownAppliesToCurrentAccount(
+  cooldown: { provider: string; profile?: string; scope?: string; endpointScope?: string },
+  scopeContext?: ProviderScopeContext,
+): boolean {
+  const account = currentAccountProfile(cooldown.provider);
+  if (account !== undefined) {
+    return cooldown.profile === account;
+  }
+  if (!cooldown.scope || cooldown.provider === 'cmem-gateway') {
+    return true;
+  }
+  const resolver = activeProviderScopeResolver();
+  if (!resolver) return true;
+  const current = resolver(cooldown.provider as QuotaProvider, scopeContext);
+  if (isEndpointWideHold(cooldown)) {
+    return current?.endpointScope === cooldown.scope;
+  }
+  return current?.scope === cooldown.scope;
+}
+
+export function isOtherActiveSessionScopeHold(
+  state: { provider: string; scope?: string; endpointScope?: string },
+): boolean {
+  if (!state.scope || !state.endpointScope || isEndpointWideHold(state)) return false;
+  const resolver = activeProviderScopeResolver();
+  if (!resolver) return false;
+  if (state.provider === 'openai-compatible') {
+    const settings = SettingsDefaultsManager.loadFromFile(paths.settings());
+    if (
+      settings.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_SESSION !== 'true'
+      && settings.CLAUDE_MEM_OPENAI_COMPAT_MODEL_FROM_HOST !== 'true'
+    ) {
+      return false;
+    }
+  }
+  const pinned = resolver(state.provider as QuotaProvider);
+  return Boolean(pinned && pinned.scope !== state.scope && pinned.endpointScope === state.endpointScope);
 }
 
 function defaultCooldownFilePath(): string {
@@ -144,11 +303,14 @@ function hydrateFromDisk(filePath: string = defaultCooldownFilePath()): void {
     if (!Array.isArray(parsed)) return;
     for (const entry of parsed as PersistedQuotaCooldown[]) {
       if (!entry || typeof entry.provider !== 'string' || typeof entry.armedAtMs !== 'number') continue;
-      cooldowns.set(cooldownKey(entry.provider, entry.profile), {
+      const key = storageKeyFor(entry.provider, entry.scope, entry.profile);
+      cooldowns.set(key, {
         provider: entry.provider,
         message: entry.message ?? 'Provider reported the inference allowance exhausted',
         ...(entry.window ? { window: entry.window } : {}),
         ...(entry.profile ? { profile: entry.profile } : {}),
+        ...(entry.scope ? { scope: entry.scope } : {}),
+        ...(entry.endpointScope ? { endpointScope: entry.endpointScope } : {}),
         ...(entry.cause === 'auth' ? { cause: 'auth' as const } : {}),
         ...(entry.auth === 'api-key' || entry.auth === 'subscription' ? { auth: entry.auth } : {}),
         ...(entry.reason ? { reason: entry.reason } : {}),
@@ -178,9 +340,11 @@ function persistToDisk(filePath: string = defaultCooldownFilePath()): void {
       .filter((state) => !isClaimOnly(state))
       .map((state) => ({
         provider: state.provider,
-        message: state.message,
+        message: sanitizeCooldownMessage(state.message),
         ...(state.window ? { window: state.window } : {}),
         ...(state.profile ? { profile: state.profile } : {}),
+        ...(state.scope ? { scope: state.scope } : {}),
+        ...(state.endpointScope ? { endpointScope: state.endpointScope } : {}),
         armedAtMs: state.armedAtMs,
         ...(state.cause ? { cause: state.cause } : {}),
         ...(state.auth ? { auth: state.auth } : {}),
@@ -272,6 +436,10 @@ export interface QuotaCooldownState {
   window?: string;
   /** 'claude': the config-dir profile whose quota was exhausted; 'codex' (fork): the CODEX_HOME. */
   profile?: string;
+  /** Non-Claude only: 16-char lowercase SHA-256 scope hash. */
+  scope?: string;
+  /** Non-Claude only: 16-char lowercase SHA-256 endpoint-only hash. */
+  endpointScope?: string;
   armedAtMs: number;
   /**
    * 'auth' for a refused credential (recordAuthCooldown). It withholds requests
@@ -322,14 +490,9 @@ export interface QuotaProbeAdmission {
  * Fork (Cob): 'claude' and 'codex' breakers are kept per account. Sessions of
  * different accounts run side by side in one worker (session-account.ts), so
  * one account's spent allowance must not drop, overwrite or hold another's.
- * Every other provider has one account and keeps its plain key.
+ * Scoped providers keep per-scope keys via storageKeyFor.
  */
 const cooldowns = new Map<string, QuotaCooldownState>();
-
-function cooldownKey(provider: QuotaProvider | string, profile?: string): string {
-  const account = profile ?? currentAccountProfile(provider);
-  return account === undefined ? provider : `${provider}#${account}`;
-}
 
 /**
  * Monotonic id for probe claims, only ever compared for equality. A claim's
@@ -360,6 +523,7 @@ export function recordQuotaExhausted(
   /** 'claude' only: the credential the refused generator billed (QuotaCooldownState.auth). */
   auth?: ClaudeCredential,
   reason?: ObserverQuotaReason,
+  scopeContext?: ProviderScopeContext,
 ): QuotaCooldownState {
   const noticeReason: ObserverQuotaReason = reason ?? (window === 'unavailable'
     ? { kind: 'unavailable' }
@@ -368,7 +532,10 @@ export function recordQuotaExhausted(
       : provider === 'claude'
         ? auth === 'api-key' ? { kind: 'api_key_limit' } : { kind: 'used_up', ...(window ? { window } : {}) }
         : { kind: 'out_of_quota' });
-  return armCooldown({ provider, message, ...(window ? { window } : {}), armedAtMs, profile, ...(auth ? { auth } : {}), reason: noticeReason });
+  return armCooldown(
+    { provider, message, ...(window ? { window } : {}), armedAtMs, profile, ...(auth ? { auth } : {}), reason: noticeReason },
+    scopeContext,
+  );
 }
 
 /**
@@ -381,41 +548,63 @@ export function recordAuthCooldown(
   provider: QuotaProvider,
   message: string,
   profile?: string,
+  scopeContext?: ProviderScopeContext,
 ): QuotaCooldownState {
-  return armCooldown({ provider, message, armedAtMs: Date.now(), profile, cause: 'auth' });
+  return armCooldown({ provider, message, armedAtMs: Date.now(), profile, cause: 'auth' }, scopeContext);
 }
 
 function armCooldown(
   armed: Pick<QuotaCooldownState, 'provider' | 'message' | 'window' | 'armedAtMs' | 'profile' | 'cause' | 'auth' | 'reason'>,
+  scopeContext?: ProviderScopeContext,
 ): QuotaCooldownState {
   hydrateFromDisk();
-  const { profile, ...rest } = armed;
+  const { profile, message, ...rest } = armed;
+  const resolvedScope = resolveProviderScope(armed.provider, scopeContext);
+  // A refused credential is endpoint-wide (isEndpointWideHold); a quota or rate-limit hold is per endpoint and model.
+  let scope = armed.cause === 'auth' ? resolvedScope?.endpointScope : resolvedScope?.scope;
+  if (scope && !roomForScopedCooldown(armed.provider, storageKeyFor(armed.provider, scope), armed.armedAtMs)) {
+    logger.warn('SESSION', `Provider has ${MAX_SCOPED_COOLDOWNS_PER_PROVIDER} active scoped cooldowns (MAX_SCOPED_COOLDOWNS_PER_PROVIDER); holding the whole provider instead`, {
+      provider: armed.provider,
+    });
+    scope = undefined;
+  }
+  const currentAccount = currentAccountProfile(armed.provider);
+  const accountProfile = currentAccount !== undefined ? (profile ?? currentAccount) : undefined;
   const state: QuotaCooldownState = {
     ...rest,
-    ...((profile ?? currentAccountProfile(armed.provider)) !== undefined
-      ? { profile: profile ?? currentAccountProfile(armed.provider) }
-      : {}),
+    message: sanitizeCooldownMessage(message),
+    ...(accountProfile !== undefined ? { profile: accountProfile } : {}),
+    ...(scope ? { scope } : {}),
+    ...(scope && resolvedScope?.endpointScope ? { endpointScope: resolvedScope.endpointScope } : {}),
     // Re-arming ends whatever probe was in flight: this IS that probe failing.
     probeInFlightSinceMs: null,
     probeClaimId: null,
   };
-  cooldowns.set(cooldownKey(armed.provider, state.profile), state);
+  cooldowns.set(storageKeyFor(armed.provider, state.scope, state.profile), state);
   persistToDisk();
   syncObserverHealthQuotaCooldown();
   return state;
 }
 
 /** Clear the breaker — call on any successful generation for that provider. */
-export function clearQuotaCooldown(provider: QuotaProvider): void {
+export function clearQuotaCooldown(provider: QuotaProvider, scopeContext?: ProviderScopeContext): void {
   hydrateFromDisk();
-  cooldowns.delete(cooldownKey(provider));
+  const resolved = resolveProviderScope(provider, scopeContext);
+  if (resolved?.scope) {
+    cooldowns.delete(`${provider}::${resolved.scope}`);
+  }
+  // A success on this endpoint proves its credential works again.
+  if (resolved?.endpointScope) {
+    cooldowns.delete(`${provider}::${resolved.endpointScope}`);
+  }
+  cooldowns.delete(accountBaseKey(provider));
   persistToDisk();
   syncObserverHealthQuotaCooldown();
 }
 
-export function getQuotaCooldown(provider: QuotaProvider): QuotaCooldownState | null {
+export function getQuotaCooldown(provider: QuotaProvider, scopeContext?: ProviderScopeContext): QuotaCooldownState | null {
   hydrateFromDisk();
-  return cooldowns.get(cooldownKey(provider)) ?? null;
+  return lookupCooldown(provider, scopeContext) ?? null;
 }
 
 /**
@@ -431,10 +620,11 @@ export function isQuotaCooldownActive(
   provider: QuotaProvider,
   nowMs: number = Date.now(),
   cooldownMs?: number,
+  scopeContext?: ProviderScopeContext,
 ): boolean {
   hydrateFromDisk();
-  const state = cooldowns.get(cooldownKey(provider));
-  if (!state || !cooldownAppliesToCurrentAccount(state)) return false;
+  const state = lookupCooldown(provider, scopeContext);
+  if (!state || !cooldownAppliesToCurrentAccount(state, scopeContext)) return false;
   return nowMs - state.armedAtMs < (cooldownMs ?? resolveQuotaCooldownMs(state.window));
 }
 
@@ -453,13 +643,12 @@ export function isQuotaCooldownActive(
 export function isQuotaCooldownHolding(
   provider: QuotaProvider,
   nowMs: number = Date.now(),
+  scopeContext?: ProviderScopeContext,
 ): boolean {
   hydrateFromDisk();
-  const state = cooldowns.get(cooldownKey(provider));
-  if (!state || !cooldownAppliesToCurrentAccount(state)) return false;
-  if (nowMs - state.armedAtMs < resolveQuotaCooldownMs(state.window)) return true;
-  const inFlight = state.probeInFlightSinceMs;
-  return inFlight !== null && nowMs - inFlight < QUOTA_PROBE_STALE_MS;
+  const state = lookupCooldown(provider, scopeContext);
+  if (!state || !cooldownAppliesToCurrentAccount(state, scopeContext)) return false;
+  return isHoldActive(state, nowMs);
 }
 
 /**
@@ -479,19 +668,20 @@ export function isQuotaCooldownHolding(
 export function tryAdmitQuotaProbe(
   provider: QuotaProvider,
   nowMs: number = Date.now(),
+  scopeContext?: ProviderScopeContext,
 ): QuotaProbeAdmission {
   // A breaker armed before a restart is still armed. Without this the first
   // call in a fresh process finds an empty Map, admits, and takes no claim —
   // the herd returns at exactly the moment the breaker should be strongest.
   hydrateFromDisk();
-  let state = cooldowns.get(cooldownKey(provider));
+  let state = lookupCooldown(provider, scopeContext);
   // A breaker armed under another Claude account says nothing about the
   // account now selected: drop it and let this request through, instead of
   // pausing capture until that account resets. Switching back re-probes the
   // first account once; one request is cheaper than keeping a breaker per
   // account.
-  if (state && !cooldownAppliesToCurrentAccount(state)) {
-    clearQuotaCooldown(provider);
+  if (state && state.provider === 'claude' && !cooldownAppliesToCurrentAccount(state, scopeContext)) {
+    clearQuotaCooldown(provider, scopeContext);
     state = undefined;
   }
   if (!state) return { admitted: true, claimId: null };
@@ -557,16 +747,19 @@ export function releaseQuotaProbe(provider: QuotaProvider, claimId: number | nul
   if (claimId === null) return;
   hydrateFromDisk();
 
-  const state = cooldowns.get(cooldownKey(provider));
-  if (state && state.probeClaimId === claimId) {
-    state.probeInFlightSinceMs = null;
-    state.probeClaimId = null;
+  for (const state of cooldowns.values()) {
+    if (state.provider === provider && state.probeClaimId === claimId) {
+      state.probeInFlightSinceMs = null;
+      state.probeClaimId = null;
+      break;
+    }
   }
 }
 
 export function resetQuotaCooldownsForTesting(): void {
   cooldowns.clear();
   resolveClaudeProfile = resolveConfigDirProfileKey;
+  testingProviderScopeResolver = undefined;
   // The latch must drop too, or a test that wrote a ledger would leak its
   // armed windows into the next test through a stale "already hydrated".
   hydrated = false;
@@ -618,6 +811,7 @@ export type UnservableProviderRouter = (
   message: string,
   window: 'unavailable' | 'rate_limit',
   profile?: string,
+  scopeContext?: ProviderScopeContext,
 ) => QuotaProvider | null;
 
 let unservableProviderRouter: UnservableProviderRouter | null = null;
@@ -683,16 +877,27 @@ export function syncObserverHealthQuotaCooldown(
     let latest: QuotaCooldownState | null = null;
     let latestUntil = 0;
     const holds: ObserverQuotaCooldown[] = [];
+    const sessionScopedHolds: Array<{ provider: string; scope: string; endpointScope: string; until: number }> = [];
     for (const state of cooldowns.values()) {
       // Neither the gateway's claim holder nor a refused credential is a quota
       // pause to announce (see isClaimOnly and QuotaCooldownState.cause).
       if (isClaimOnly(state) || state.cause === 'auth') continue;
       const until = state.armedAtMs + (cooldownMs ?? resolveQuotaCooldownMs(state.window));
       if (until <= nowMs) continue;
+      if (state.scope && state.endpointScope && !cooldownAppliesToCurrentAccount(state)) {
+        sessionScopedHolds.push({
+          provider: state.provider,
+          scope: state.scope,
+          endpointScope: state.endpointScope,
+          until,
+        });
+      }
       holds.push({
         active: true,
         provider: state.provider,
         ...(state.profile ? { profile: state.profile } : {}),
+        ...(state.scope ? { scope: state.scope } : {}),
+        ...(state.endpointScope ? { endpointScope: state.endpointScope } : {}),
         armedAt: state.armedAtMs,
         until,
         ...(state.auth ? { auth: state.auth } : {}),
@@ -718,6 +923,9 @@ export function syncObserverHealthQuotaCooldown(
       // The account it pauses: the SessionStart notice shows it only while
       // that account is selected (cooldownAppliesToCurrentAccount).
       ...(latest.profile ? { profile: latest.profile } : {}),
+      ...(latest.scope ? { scope: latest.scope } : {}),
+      ...(latest.endpointScope ? { endpointScope: latest.endpointScope } : {}),
+      ...(sessionScopedHolds.length > 0 ? { sessionScopedHolds } : {}),
       armedAt: latest.armedAtMs,
       until: latestUntil,
       ...(latest.window ? { window: latest.window } : {}),

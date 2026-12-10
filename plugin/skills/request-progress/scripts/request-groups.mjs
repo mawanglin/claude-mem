@@ -13,131 +13,6 @@ var __export = (target, all) => {
     __defProp(target, name, { get: all[name], enumerable: true });
 };
 
-// src/shared/expand-home.ts
-import { homedir } from "os";
-import { join } from "path";
-function expandHome(filePath, platform = process.platform, home = homedir()) {
-  if (typeof filePath !== "string" || filePath.length === 0) return filePath;
-  if (filePath === "~") return home;
-  if (filePath.startsWith("~/") || platform === "win32" && filePath.startsWith("~\\")) {
-    return join(home, filePath.slice(2));
-  }
-  return filePath;
-}
-var init_expand_home = __esm({
-  "src/shared/expand-home.ts"() {
-    "use strict";
-  }
-});
-
-// src/shared/hook-constants.ts
-function hookProcessOverheadMs(platform = process.platform) {
-  return platform === "win32" ? 8e3 : 5e3;
-}
-function defaultSessionInitRequestTimeoutMs(platform = process.platform) {
-  return HOOK_TIMEOUTS.SESSION_INIT_HOOK_CAP - hookProcessOverheadMs(platform);
-}
-function getTimeout(baseTimeout) {
-  return process.platform === "win32" ? Math.round(baseTimeout * HOOK_TIMEOUTS.WINDOWS_MULTIPLIER) : baseTimeout;
-}
-var SESSION_INIT_HOOK_CAP_MS, HOOK_TIMEOUTS;
-var init_hook_constants = __esm({
-  "src/shared/hook-constants.ts"() {
-    "use strict";
-    SESSION_INIT_HOOK_CAP_MS = 15e3;
-    HOOK_TIMEOUTS = {
-      HEALTH_CHECK: 3e3,
-      // Worker health check (3s — healthy worker responds in <100ms)
-      API_REQUEST: 3e4,
-      // Hook API calls should outlive health probes but stay below hook caps
-      SESSION_INIT_HOOK_CAP: SESSION_INIT_HOOK_CAP_MS,
-      SESSION_INIT_REQUEST: 1e4,
-      // POSIX default for the whole session-init round-trip (plan-17 step 3): the cap minus the hook's own overhead; never Windows-scaled up
-      SESSION_INIT_REQUEST_MAX: SESSION_INIT_HOOK_CAP_MS - 1e3,
-      // Upper bound for CLAUDE_MEM_SESSION_INIT_TIMEOUT_MS: process-exit margin below the cap
-      HOOK_READINESS_WAIT: 1e4,
-      // Per-hook wait for an already-starting worker to finish DB/search init
-      POST_SPAWN_WAIT: 15e3,
-      // Wait for daemon to start after spawn (starts in <1s on Linux, 6-8s on macOS with Chroma)
-      READINESS_WAIT: 3e4,
-      // Wait for DB + search init after spawn (typically <5s)
-      PORT_IN_USE_WAIT: 3e3,
-      // Wait when port occupied but health failing
-      POWERSHELL_COMMAND: 1e4,
-      // PowerShell process enumeration (10s - typically completes in <1s)
-      WINDOWS_MULTIPLIER: 1.5
-    };
-  }
-});
-
-// src/shared/install-port.ts
-import { createHash } from "crypto";
-import { existsSync, readFileSync } from "fs";
-import { homedir as homedir2 } from "os";
-import { join as join2, resolve, win32 } from "path";
-function defaultDataDir() {
-  return process.env.CLAUDE_MEM_DATA_DIR || join2(homedir2(), ".claude-mem");
-}
-function readSettings(dataDir) {
-  const settingsPath = join2(expandHome(dataDir), "settings.json");
-  if (!existsSync(settingsPath)) return null;
-  try {
-    const document = JSON.parse(readFileSync(settingsPath, "utf8").replace(/^\uFEFF/, ""));
-    const nested = document.env;
-    return nested && typeof nested === "object" && !Array.isArray(nested) && Object.keys(nested).some((key) => key.startsWith("CLAUDE_MEM_")) ? nested : document;
-  } catch {
-    return null;
-  }
-}
-function hasLegacyWindowsWorkerPort(dataDir) {
-  return String(readSettings(dataDir)?.CLAUDE_MEM_WORKER_PORT ?? "").trim() === LEGACY_WINDOWS_WORKER_PORT;
-}
-function hasLegacyWindowsServerPort(dataDir) {
-  const settings2 = readSettings(dataDir);
-  return ["CLAUDE_MEM_SERVER_URL", "CLAUDE_MEM_SERVER_BETA_URL"].some((key) => {
-    const value = settings2?.[key];
-    if (typeof value !== "string") return false;
-    try {
-      return new URL(value).port === String(LEGACY_WINDOWS_SERVER_PORT);
-    } catch {
-      return false;
-    }
-  });
-}
-function getInstallPortOffset(dataDir = defaultDataDir(), options = {}) {
-  const platform = options.platform ?? process.platform;
-  const uid = options.uid === void 0 ? typeof process.getuid === "function" ? process.getuid() : null : options.uid;
-  if (uid !== null) return (uid % 100 + 100) % 100;
-  if (platform === "win32" && hasLegacyWindowsWorkerPort(dataDir)) return LEGACY_WINDOWS_PORT_OFFSET;
-  const expandedDataDir = expandHome(dataDir, platform);
-  let normalizedDataDir = platform === "win32" ? win32.resolve(expandedDataDir) : resolve(expandedDataDir);
-  if (platform === "win32") normalizedDataDir = normalizedDataDir.toLowerCase();
-  return createHash("sha256").update(normalizedDataDir, "utf8").digest().readUInt32BE(0) % 100;
-}
-function getDefaultWorkerPort(dataDir, options) {
-  return WORKER_PORT_BASE + getInstallPortOffset(dataDir, options);
-}
-function getDefaultServerPort(dataDir = defaultDataDir(), options = {}) {
-  const platform = options.platform ?? process.platform;
-  const uid = options.uid === void 0 ? typeof process.getuid === "function" ? process.getuid() : null : options.uid;
-  if (platform === "win32" && uid === null && hasLegacyWindowsServerPort(dataDir)) {
-    return LEGACY_WINDOWS_SERVER_PORT;
-  }
-  return SERVER_PORT_BASE + getInstallPortOffset(dataDir, options);
-}
-var WORKER_PORT_BASE, SERVER_PORT_BASE, LEGACY_WINDOWS_WORKER_PORT, LEGACY_WINDOWS_PORT_OFFSET, LEGACY_WINDOWS_SERVER_PORT;
-var init_install_port = __esm({
-  "src/shared/install-port.ts"() {
-    "use strict";
-    init_expand_home();
-    WORKER_PORT_BASE = 37700;
-    SERVER_PORT_BASE = 37877;
-    LEGACY_WINDOWS_WORKER_PORT = "37777";
-    LEGACY_WINDOWS_PORT_OFFSET = 77;
-    LEGACY_WINDOWS_SERVER_PORT = 37954;
-  }
-});
-
 // src/shared/hook-io.ts
 function bypassWrite(chunk) {
   const writer = pinnedBypassWrite ?? process.stderr.write.bind(process.stderr);
@@ -158,13 +33,13 @@ var init_hook_io = __esm({
 // src/shared/atomic-json.ts
 import {
   closeSync,
-  existsSync as existsSync2,
+  existsSync,
   fchmodSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
   openSync,
-  readFileSync as readFileSync2,
+  readFileSync,
   readlinkSync,
   realpathSync,
   renameSync,
@@ -173,7 +48,7 @@ import {
   writeSync
 } from "fs";
 import { randomBytes } from "crypto";
-import { basename, dirname, join as join3, resolve as resolve2 } from "path";
+import { basename, dirname, join, resolve } from "path";
 function stripUtf8Bom(raw) {
   return raw.replace(/^\uFEFF/, "");
 }
@@ -181,10 +56,10 @@ function parseJsonWithBom(raw) {
   return JSON.parse(stripUtf8Bom(raw));
 }
 function readJsonFileWithBom(filepath) {
-  return parseJsonWithBom(readFileSync2(filepath, "utf-8"));
+  return parseJsonWithBom(readFileSync(filepath, "utf-8"));
 }
 function ensureDirectoryExists(directoryPath) {
-  if (!existsSync2(directoryPath)) {
+  if (!existsSync(directoryPath)) {
     mkdirSync(directoryPath, { recursive: true });
   }
 }
@@ -195,7 +70,7 @@ function physicalPathOf(filePath) {
     if (err.code !== "ENOENT") throw err;
     const parent = dirname(filePath);
     if (parent === filePath) return filePath;
-    return join3(physicalPathOf(parent), basename(filePath));
+    return join(physicalPathOf(parent), basename(filePath));
   }
 }
 function resolveSymlinkWriteTarget(filePath) {
@@ -203,7 +78,7 @@ function resolveSymlinkWriteTarget(filePath) {
   const followed = /* @__PURE__ */ new Set();
   try {
     while (lstatSync(resolved).isSymbolicLink()) {
-      const absolute = resolve2(resolved);
+      const absolute = resolve(resolved);
       if (followed.has(absolute)) {
         throw Object.assign(new Error(`Symlink loop at ${resolved}`), { code: "ELOOP" });
       }
@@ -216,7 +91,7 @@ function resolveSymlinkWriteTarget(filePath) {
         emitDiagnostic(`claude-mem: realpathSync failed for ${resolved}, resolving symlink manually: ${realpathError.message}
 `);
         const linkTarget = readlinkSync(resolved);
-        resolved = resolve2(physicalPathOf(dirname(resolve2(resolved))), linkTarget);
+        resolved = resolve(physicalPathOf(dirname(resolve(resolved))), linkTarget);
       }
     }
   } catch (err) {
@@ -250,7 +125,7 @@ function writeBufferAtomic(filepath, payload, options = {}) {
   ensureDirectoryExists(dirname(resolved));
   const dir = dirname(resolved);
   const base = basename(resolved);
-  const tmpPath = join3(dir, `.${base}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
+  const tmpPath = join(dir, `.${base}.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
   let mode = options.mode;
   if (mode === void 0) {
     try {
@@ -320,6 +195,23 @@ var init_atomic_json = __esm({
   }
 });
 
+// src/shared/expand-home.ts
+import { homedir } from "os";
+import { join as join2 } from "path";
+function expandHome(filePath, platform = process.platform, home = homedir()) {
+  if (typeof filePath !== "string" || filePath.length === 0) return filePath;
+  if (filePath === "~") return home;
+  if (filePath.startsWith("~/") || platform === "win32" && filePath.startsWith("~\\")) {
+    return join2(home, filePath.slice(2));
+  }
+  return filePath;
+}
+var init_expand_home = __esm({
+  "src/shared/expand-home.ts"() {
+    "use strict";
+  }
+});
+
 // src/shared/settings-document-shape.ts
 function classifySettingsDocument(document) {
   const env = document.env;
@@ -337,7 +229,7 @@ var init_settings_document_shape = __esm({
 });
 
 // src/shared/settings-document.ts
-import { existsSync as existsSync3, renameSync as renameSync2 } from "fs";
+import { existsSync as existsSync2, renameSync as renameSync2 } from "fs";
 function withoutStaleRootCopies(document) {
   if (classifySettingsDocument(document) !== "nested") return document;
   return Object.fromEntries(Object.entries(document).filter(([key]) => !key.startsWith("CLAUDE_MEM_")));
@@ -346,7 +238,7 @@ function cloneDocument(document) {
   return JSON.parse(JSON.stringify(document));
 }
 function loadDocument(path4) {
-  if (!existsSync3(path4)) return { exists: false };
+  if (!existsSync2(path4)) return { exists: false };
   try {
     const parsed = readJsonFileWithBom(path4);
     if (!isSettingsRecord(parsed)) return { exists: true, error: new Error("settings.json must contain a JSON object") };
@@ -358,7 +250,7 @@ function loadDocument(path4) {
 function unusedQuarantinePath(path4) {
   const base = `${path4}.corrupt-${Date.now()}`;
   let candidate = base;
-  for (let suffix = 1; existsSync3(candidate); suffix++) candidate = `${base}-${suffix}`;
+  for (let suffix = 1; existsSync2(candidate); suffix++) candidate = `${base}-${suffix}`;
   return candidate;
 }
 function updateSettingsDocument(path4, updates, seed = {}, mutate, options = {}) {
@@ -392,7 +284,7 @@ function updateSettingsDocument(path4, updates, seed = {}, mutate, options = {})
   }
 }
 function restoreQuarantined(quarantinedTo, path4) {
-  if (existsSync3(path4)) return false;
+  if (existsSync2(path4)) return false;
   try {
     renameSync2(quarantinedTo, path4);
     return true;
@@ -411,17 +303,17 @@ var init_settings_document = __esm({
 });
 
 // src/shared/data-dir.ts
-import { existsSync as existsSync4 } from "fs";
-import { homedir as homedir3 } from "os";
-import { join as join4 } from "path";
+import { existsSync as existsSync3 } from "fs";
+import { homedir as homedir2 } from "os";
+import { join as join3 } from "path";
 function resolveDataDir() {
   if (process.env.CLAUDE_MEM_DATA_DIR) {
     return expandHome(process.env.CLAUDE_MEM_DATA_DIR);
   }
-  const defaultDataDir2 = join4(homedir3(), ".claude-mem");
-  const settingsPath = join4(defaultDataDir2, "settings.json");
+  const defaultDataDir2 = join3(homedir2(), ".claude-mem");
+  const settingsPath = join3(defaultDataDir2, "settings.json");
   try {
-    if (existsSync4(settingsPath)) {
+    if (existsSync3(settingsPath)) {
       const raw = readJsonFileWithBom(settingsPath);
       if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return defaultDataDir2;
       const settings2 = settingsTarget(raw);
@@ -439,6 +331,114 @@ var init_data_dir = __esm({
     init_atomic_json();
     init_expand_home();
     init_settings_document();
+  }
+});
+
+// src/shared/hook-constants.ts
+function hookProcessOverheadMs(platform = process.platform) {
+  return platform === "win32" ? 8e3 : 5e3;
+}
+function defaultSessionInitRequestTimeoutMs(platform = process.platform) {
+  return HOOK_TIMEOUTS.SESSION_INIT_HOOK_CAP - hookProcessOverheadMs(platform);
+}
+function getTimeout(baseTimeout) {
+  return process.platform === "win32" ? Math.round(baseTimeout * HOOK_TIMEOUTS.WINDOWS_MULTIPLIER) : baseTimeout;
+}
+var SESSION_INIT_HOOK_CAP_MS, HOOK_TIMEOUTS;
+var init_hook_constants = __esm({
+  "src/shared/hook-constants.ts"() {
+    "use strict";
+    SESSION_INIT_HOOK_CAP_MS = 15e3;
+    HOOK_TIMEOUTS = {
+      HEALTH_CHECK: 3e3,
+      // Worker health check (3s — healthy worker responds in <100ms)
+      API_REQUEST: 3e4,
+      // Hook API calls should outlive health probes but stay below hook caps
+      SESSION_INIT_HOOK_CAP: SESSION_INIT_HOOK_CAP_MS,
+      SESSION_INIT_REQUEST: 1e4,
+      // POSIX default for the whole session-init round-trip (plan-17 step 3): the cap minus the hook's own overhead; never Windows-scaled up
+      SESSION_INIT_REQUEST_MAX: SESSION_INIT_HOOK_CAP_MS - 1e3,
+      // Upper bound for CLAUDE_MEM_SESSION_INIT_TIMEOUT_MS: process-exit margin below the cap
+      HOOK_READINESS_WAIT: 1e4,
+      // Per-hook wait for an already-starting worker to finish DB/search init
+      POST_SPAWN_WAIT: 15e3,
+      // Wait for daemon to start after spawn (starts in <1s on Linux, 6-8s on macOS with Chroma)
+      READINESS_WAIT: 3e4,
+      // Wait for DB + search init after spawn (typically <5s)
+      PORT_IN_USE_WAIT: 3e3,
+      // Wait when port occupied but health failing
+      POWERSHELL_COMMAND: 1e4,
+      // PowerShell process enumeration (10s - typically completes in <1s)
+      WINDOWS_MULTIPLIER: 1.5
+    };
+  }
+});
+
+// src/shared/install-port.ts
+import { createHash } from "crypto";
+import { existsSync as existsSync4, readFileSync as readFileSync2 } from "fs";
+import { homedir as homedir3 } from "os";
+import { join as join4, resolve as resolve2, win32 } from "path";
+function defaultDataDir() {
+  return process.env.CLAUDE_MEM_DATA_DIR || join4(homedir3(), ".claude-mem");
+}
+function readSettings(dataDir) {
+  const settingsPath = join4(expandHome(dataDir), "settings.json");
+  if (!existsSync4(settingsPath)) return null;
+  try {
+    const document = JSON.parse(readFileSync2(settingsPath, "utf8").replace(/^\uFEFF/, ""));
+    const nested = document.env;
+    return nested && typeof nested === "object" && !Array.isArray(nested) && Object.keys(nested).some((key) => key.startsWith("CLAUDE_MEM_")) ? nested : document;
+  } catch {
+    return null;
+  }
+}
+function hasLegacyWindowsWorkerPort(dataDir) {
+  return String(readSettings(dataDir)?.CLAUDE_MEM_WORKER_PORT ?? "").trim() === LEGACY_WINDOWS_WORKER_PORT;
+}
+function hasLegacyWindowsServerPort(dataDir) {
+  const settings2 = readSettings(dataDir);
+  return ["CLAUDE_MEM_SERVER_URL", "CLAUDE_MEM_SERVER_BETA_URL"].some((key) => {
+    const value = settings2?.[key];
+    if (typeof value !== "string") return false;
+    try {
+      return new URL(value).port === String(LEGACY_WINDOWS_SERVER_PORT);
+    } catch {
+      return false;
+    }
+  });
+}
+function getInstallPortOffset(dataDir = defaultDataDir(), options = {}) {
+  const platform = options.platform ?? process.platform;
+  const uid = options.uid === void 0 ? typeof process.getuid === "function" ? process.getuid() : null : options.uid;
+  if (uid !== null) return (uid % 100 + 100) % 100;
+  if (platform === "win32" && hasLegacyWindowsWorkerPort(dataDir)) return LEGACY_WINDOWS_PORT_OFFSET;
+  const expandedDataDir = expandHome(dataDir, platform);
+  let normalizedDataDir = platform === "win32" ? win32.resolve(expandedDataDir) : resolve2(expandedDataDir);
+  if (platform === "win32") normalizedDataDir = normalizedDataDir.toLowerCase();
+  return createHash("sha256").update(normalizedDataDir, "utf8").digest().readUInt32BE(0) % 100;
+}
+function getDefaultWorkerPort(dataDir, options) {
+  return WORKER_PORT_BASE + getInstallPortOffset(dataDir, options);
+}
+function getDefaultServerPort(dataDir = defaultDataDir(), options = {}) {
+  const platform = options.platform ?? process.platform;
+  const uid = options.uid === void 0 ? typeof process.getuid === "function" ? process.getuid() : null : options.uid;
+  if (platform === "win32" && uid === null && hasLegacyWindowsServerPort(dataDir)) {
+    return LEGACY_WINDOWS_SERVER_PORT;
+  }
+  return SERVER_PORT_BASE + getInstallPortOffset(dataDir, options);
+}
+var WORKER_PORT_BASE, SERVER_PORT_BASE, LEGACY_WINDOWS_WORKER_PORT, LEGACY_WINDOWS_PORT_OFFSET, LEGACY_WINDOWS_SERVER_PORT;
+var init_install_port = __esm({
+  "src/shared/install-port.ts"() {
+    "use strict";
+    init_expand_home();
+    WORKER_PORT_BASE = 37700;
+    SERVER_PORT_BASE = 37877;
+    LEGACY_WINDOWS_WORKER_PORT = "37777";
+    LEGACY_WINDOWS_PORT_OFFSET = 77;
+    LEGACY_WINDOWS_SERVER_PORT = 37954;
   }
 });
 
@@ -506,6 +506,11 @@ var init_paths = __esm({
 // src/utils/logger.ts
 import { closeSync as closeSync2, existsSync as existsSync5, fstatSync, mkdirSync as mkdirSync2, openSync as openSync2, statSync as statSync2, writeSync as writeSync2 } from "fs";
 import { dirname as dirname3, join as join6 } from "path";
+function parseLogLevel(value) {
+  const name = (value || "INFO").toString().toUpperCase();
+  const level = LogLevel[name];
+  return typeof level === "number" ? level : 1 /* INFO */;
+}
 function escapeLineBreaks(value) {
   return value.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
 }
@@ -612,8 +617,7 @@ var init_logger = __esm({
             const settingsPath = paths.settings();
             if (existsSync5(settingsPath)) {
               const settings2 = settingsTarget(readJsonFileWithBom(settingsPath));
-              const envLevel = (settings2.CLAUDE_MEM_LOG_LEVEL || "INFO").toString().toUpperCase();
-              this.level = LogLevel[envLevel] ?? 1 /* INFO */;
+              this.level = parseLogLevel(settings2.CLAUDE_MEM_LOG_LEVEL);
             } else {
               this.level = 1 /* INFO */;
             }
@@ -864,7 +868,7 @@ var init_api_agent_limits = __esm({
   }
 });
 
-// src/shared/openrouter-base-url.ts
+// src/shared/chat-completions-url.ts
 function isHttpUrl(value) {
   try {
     return HTTP_URL_PROTOCOLS.has(new URL(value).protocol);
@@ -872,18 +876,24 @@ function isHttpUrl(value) {
     return false;
   }
 }
-function warnUnusableBaseUrl(value) {
-  if (lastWarnedBaseUrl === value) return;
-  lastWarnedBaseUrl = value;
-  logger.warn("SDK", "CLAUDE_MEM_OPENROUTER_BASE_URL is not an http(s) URL; requests to it will fail until it is fixed", { baseUrl: value });
+function warnUnusableBaseUrl(value, settingName) {
+  if (lastWarnedBaseUrlBySetting.get(settingName) === value) return;
+  if (!lastWarnedBaseUrlBySetting.has(settingName) && lastWarnedBaseUrlBySetting.size >= MAX_WARNED_SETTINGS) {
+    const oldestKey = lastWarnedBaseUrlBySetting.keys().next().value;
+    if (oldestKey !== void 0) {
+      lastWarnedBaseUrlBySetting.delete(oldestKey);
+    }
+  }
+  lastWarnedBaseUrlBySetting.set(settingName, value);
+  logger.warn("SDK", `${settingName} is not an http(s) URL; requests to it will fail until it is fixed`, { baseUrl: value });
 }
-function resolveOpenRouterChatCompletionsUrl(baseUrl) {
+function resolveChatCompletionsUrl(baseUrl, options) {
   const trimmed = (baseUrl ?? "").trim();
   if (!trimmed) {
-    return DEFAULT_OPENROUTER_API_URL;
+    return options?.defaultUrl ?? "";
   }
   if (!isHttpUrl(trimmed)) {
-    warnUnusableBaseUrl(trimmed);
+    warnUnusableBaseUrl(trimmed, options?.settingName || "Base URL");
     const normalized = trimmed.replace(TRAILING_SLASHES, "");
     return normalized.toLowerCase().endsWith(CHAT_COMPLETIONS_PATH) ? normalized : `${normalized}${CHAT_COMPLETIONS_PATH}`;
   }
@@ -892,6 +902,26 @@ function resolveOpenRouterChatCompletionsUrl(baseUrl) {
   url3.pathname = path4.toLowerCase().endsWith(CHAT_COMPLETIONS_PATH) ? path4 : `${path4}${CHAT_COMPLETIONS_PATH}`;
   return url3.href;
 }
+var CHAT_COMPLETIONS_PATH, HTTP_URL_PROTOCOLS, TRAILING_SLASHES, MAX_WARNED_SETTINGS, lastWarnedBaseUrlBySetting;
+var init_chat_completions_url = __esm({
+  "src/shared/chat-completions-url.ts"() {
+    "use strict";
+    init_logger();
+    CHAT_COMPLETIONS_PATH = "/chat/completions";
+    HTTP_URL_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:"]);
+    TRAILING_SLASHES = /\/+$/;
+    MAX_WARNED_SETTINGS = 16;
+    lastWarnedBaseUrlBySetting = /* @__PURE__ */ new Map();
+  }
+});
+
+// src/shared/openrouter-base-url.ts
+function resolveOpenRouterChatCompletionsUrl(baseUrl) {
+  return resolveChatCompletionsUrl(baseUrl, {
+    defaultUrl: DEFAULT_OPENROUTER_API_URL,
+    settingName: "CLAUDE_MEM_OPENROUTER_BASE_URL"
+  });
+}
 function isOpenRouterApiUrl(apiUrl) {
   try {
     return new URL(apiUrl).hostname.toLowerCase() === "openrouter.ai";
@@ -899,16 +929,12 @@ function isOpenRouterApiUrl(apiUrl) {
     return false;
   }
 }
-var DEFAULT_OPENROUTER_API_URL, CHAT_COMPLETIONS_PATH, HTTP_URL_PROTOCOLS, TRAILING_SLASHES, lastWarnedBaseUrl;
+var DEFAULT_OPENROUTER_API_URL;
 var init_openrouter_base_url = __esm({
   "src/shared/openrouter-base-url.ts"() {
     "use strict";
-    init_logger();
+    init_chat_completions_url();
     DEFAULT_OPENROUTER_API_URL = "https://openrouter.ai/api/v1/chat/completions";
-    CHAT_COMPLETIONS_PATH = "/chat/completions";
-    HTTP_URL_PROTOCOLS = /* @__PURE__ */ new Set(["http:", "https:"]);
-    TRAILING_SLASHES = /\/+$/;
-    lastWarnedBaseUrl = null;
   }
 });
 
@@ -930,13 +956,14 @@ function envFileSetsAnthropicBaseUrl(settingsPath) {
     return true;
   }
 }
-function hasPinnedShippedHaiku(flatSettings, settingsPath) {
+function aliasForPinnedShippedModel(flatSettings, settingsPath) {
   const model = flatSettings.CLAUDE_MEM_MODEL;
-  if (typeof model !== "string" || !PINNED_SHIPPED_HAIKU_MODELS.has(model.trim())) {
-    return false;
-  }
+  if (typeof model !== "string") return null;
+  const trimmed = model.trim();
+  const alias = PINNED_SHIPPED_HAIKU_MODELS.has(trimmed) ? "haiku" : PINNED_SHIPPED_SONNET_MODELS.has(trimmed) ? "sonnet" : null;
+  if (alias === null) return null;
   const authMethod = typeof flatSettings.CLAUDE_MEM_CLAUDE_AUTH_METHOD === "string" ? flatSettings.CLAUDE_MEM_CLAUDE_AUTH_METHOD.trim() : "";
-  return authMethod !== "gateway" && !envFileSetsAnthropicBaseUrl(settingsPath);
+  return authMethod !== "gateway" && !envFileSetsAnthropicBaseUrl(settingsPath) ? alias : null;
 }
 function hasRetiredOpenRouterDefault(flatSettings) {
   const model = flatSettings.CLAUDE_MEM_OPENROUTER_MODEL;
@@ -972,7 +999,7 @@ function migratedCloudSyncHubUrl(raw) {
   }
   return null;
 }
-var LEGACY_TELEGRAM_TRIGGER_TYPES, LEGACY_CLOUD_SYNC_HUB_HOST, DIRECT_SUPABASE_CLOUD_SYNC_HUB_HOST, CANONICAL_CLOUD_SYNC_HUB_URL, RETIRED_OPENROUTER_DEFAULT_MODELS, PINNED_SHIPPED_HAIKU_MODELS, DEFAULT_LLM_TIMEOUT_MS, CHANGED_SHIPPED_DEFAULTS, raisedDefaultFailuresReported, SettingsDefaultsManager;
+var LEGACY_TELEGRAM_TRIGGER_TYPES, LEGACY_CLOUD_SYNC_HUB_HOST, DIRECT_SUPABASE_CLOUD_SYNC_HUB_HOST, CANONICAL_CLOUD_SYNC_HUB_URL, RETIRED_OPENROUTER_DEFAULT_MODELS, PINNED_SHIPPED_HAIKU_MODELS, PINNED_SHIPPED_SONNET_MODELS, DEFAULT_LLM_TIMEOUT_MS, CHANGED_SHIPPED_DEFAULTS, raisedDefaultFailuresReported, SettingsDefaultsManager;
 var init_SettingsDefaultsManager = __esm({
   "src/shared/SettingsDefaultsManager.ts"() {
     "use strict";
@@ -993,6 +1020,10 @@ var init_SettingsDefaultsManager = __esm({
     PINNED_SHIPPED_HAIKU_MODELS = /* @__PURE__ */ new Set([
       "claude-haiku-4-5-20251001",
       "claude-haiku-4-5"
+    ]);
+    PINNED_SHIPPED_SONNET_MODELS = /* @__PURE__ */ new Set([
+      "claude-sonnet-4-5",
+      "claude-sonnet-4-6"
     ]);
     DEFAULT_LLM_TIMEOUT_MS = 18e4;
     CHANGED_SHIPPED_DEFAULTS = [
@@ -1017,6 +1048,8 @@ var init_SettingsDefaultsManager = __esm({
     SettingsDefaultsManager = class {
       static DEFAULTS = {
         CLAUDE_MEM_SKILLS_DISABLED: "",
+        // 'true' drops ./hooks-module.js from the installed hooks.json (hooks-module-selection.ts).
+        CLAUDE_MEM_HOOKS_MODULE_DISABLED: "false",
         CLAUDE_MEM_MEMORY_SEARCH_HOOK_ENABLED: "true",
         CLAUDE_MEM_MEMORY_INSTRUCTIONS_ENABLED: "true",
         // Explicit JSON [{path, project, platformSource?}]. Empty means no files imported.
@@ -1127,6 +1160,8 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_OPENROUTER_EXTRA_BODY: "",
         CLAUDE_MEM_OPENROUTER_REASONING_EFFORT: "",
         // none | minimal | low | medium | high. Empty disables reasoning on openrouter.ai and the cmem gateway. A set effort is openrouter.ai only.
+        CLAUDE_MEM_OPENROUTER_OBSERVATION_BATCH_SIZE: "1",
+        // Queued same-context events per OpenRouter observer prompt (1-32); opt-in.
         CLAUDE_MEM_OPENAI_COMPAT_PRESET: "",
         // Named endpoint preset for the openai-compatible provider (nvidia-nim, deepseek, groq, together, vllm, ollama, lmstudio, rapidmlx). Empty = 'custom', configure the base URL by hand.
         CLAUDE_MEM_OPENAI_COMPAT_API_KEY: "",
@@ -1148,16 +1183,37 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_OPENAI_COMPAT_REASONING_EFFORT: "",
         CLAUDE_MEM_OPENAI_COMPAT_REASONING: "",
         // off | on. Empty = off: every openai-compatible request sends reasoning:{enabled:false}. "on" leaves reasoning to the endpoint.
+        CLAUDE_MEM_OPENAI_COMPAT_EXTRA_BODY: "",
         CLAUDE_MEM_OPENAI_COMPAT_OBSERVATION_BATCH_SIZE: "1",
         // Queued same-context events per observer prompt (1-32); opt-in.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_MODELS: "",
+        // Opt-in ordered same-endpoint fallback models (comma/newline separated); file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_PRESET: "",
+        // Opt-in secondary openai-compatible preset; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_BASE_URL: "",
+        // Opt-in secondary openai-compatible base URL; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_MODEL: "",
+        // Opt-in secondary openai-compatible model id; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_API_KEY: "",
+        // Opt-in secondary openai-compatible API key; never inherits primary key; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_API_KEYS: "",
+        // Opt-in secondary openai-compatible API key pool; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_PROFILES: "",
+        // JSON map of named openai-compatible profiles (no raw credentials); file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_PRIMARY_PROFILE: "",
+        // Optional named profile from CLAUDE_MEM_OPENAI_COMPAT_PROFILES for primary endpoint; file/env only.
+        CLAUDE_MEM_OPENAI_COMPAT_FALLBACK_PROFILE: "",
+        // Optional named profile from CLAUDE_MEM_OPENAI_COMPAT_PROFILES for secondary failover; file/env only.
         CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER: "claude",
         // 'claude' (the Anthropic plan; '' means this too) | 'codex' (the local Codex CLI's ChatGPT login) | 'gemini' | 'openrouter' | 'openai-compatible' | 'off': where observer work goes while the selected provider cannot serve (spent allowance, rate limit or over capacity past its retries, outage, repeated unusable replies). Claude is used only when a Claude login or key exists; Codex only when a ChatGPT login exists. Values: QUOTA_FALLBACK_OPTIONS in src/ui/provider-options.ts
         CLAUDE_MEM_QUOTA_FALLBACK_MODEL: "",
         // Claude model for a Claude fallback run; '' = CLAUDE_MEM_MODEL and tier routing. Ignored for other fallbacks (only ClaudeProvider reads modelOverride)
         CLAUDE_MEM_QUOTA_FALLBACK_AUTH_METHOD: "",
         // '' (off) | 'subscription' | 'api-key': the Claude credential to run on while the primary one is held for quota. 'subscription': the Claude Code login, for a spent ANTHROPIC_API_KEY. 'api-key': ANTHROPIC_FALLBACK_API_KEY from .env, for a login that is spent or paused by the quota guard. Tried before CLAUDE_MEM_QUOTA_FALLBACK_PROVIDER
+        CLAUDE_MEM_QUOTA_ALLOW_EXTRA_USAGE: "false",
+        // Opt-in: when Claude's current rate-limit event confirms extra usage, the subscription observer skips the included windows (five-hour, weekly); the overage window's threshold and refusal still apply
         CLAUDE_MEM_QUOTA_THRESHOLD_FIVE_HOUR: "0.95",
-        // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it
+        // Quota guard (#4230): subscription observer stops at this utilization of the window. A provider rejection always stops it, unless CLAUDE_MEM_QUOTA_ALLOW_EXTRA_USAGE is on and Claude confirms extra usage
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY: "0.93",
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY_OPUS: "0.93",
         CLAUDE_MEM_QUOTA_THRESHOLD_SEVEN_DAY_SONNET: "0.92",
@@ -1193,6 +1249,8 @@ var init_SettingsDefaultsManager = __esm({
         // 'false' = no work-state section at SessionStart and no work_state_* MCP tools, for hosts that track work their own way
         CLAUDE_MEM_WORK_STATE_BATCH_ENABLED: "false",
         // opt-in grouped writes: only 'true' adds the `items` form to work_state_write
+        CLAUDE_MEM_ENRICH_ALL_TOOLS: "false",
+        // opt-in: only 'true' extends error enrichment to third-party OpenCode tools
         CLAUDE_MEM_AUTO_CLEAR_ENABLED: "false",
         // Claude Code mod (src/mods/auto-clear, in plugin/hooks/hooks-module.js): at CLAUDE_MEM_AUTO_CLEAR_PERCENT of the context window, Claude saves its work state, then /clear runs and a continuation prompt built from that save is sent ("continue" when the save left its blanks out). Off unless set to 'true'. Needs work state on
         CLAUDE_MEM_AUTO_CLEAR_PERCENT: "40",
@@ -1201,6 +1259,8 @@ var init_SettingsDefaultsManager = __esm({
         // 'false' = never block a full-file Read; the file's observation timeline is still added as context
         CLAUDE_MEM_LINE_ANCHORS_ENABLED: "false",
         // #4943, opt-in: the worker records line anchors in observation metadata and the file-context timeline shows where that code is now (@L123) or "(code changed since)". Only 'true' turns it on
+        CLAUDE_MEM_PI_TOOL_HINT_ENABLED: "false",
+        // opt-in: inject a bounded allowlisted one-shot <claude-mem-tool-hint> block into Pi's next turn after a rejected tool validation error
         CLAUDE_MEM_FOLDER_CLAUDEMD_ENABLED: "false",
         CLAUDE_MEM_FOLDER_USE_LOCAL_MD: "false",
         // When true, writes to CLAUDE.local.md instead of CLAUDE.md
@@ -1295,6 +1355,12 @@ var init_SettingsDefaultsManager = __esm({
         // memory text to that vendor. Any other value is rejected. Applies to new
         // collections only — changing it requires re-indexing.
         CLAUDE_MEM_CHROMA_EMBEDDING_FUNCTION: "default",
+        // How observation facts enter the vector index. 'separate' keeps the
+        // historical one-document-per-fact shape; 'joined' embeds one document for
+        // all of a row's facts; 'off' leaves them out and indexes the narrative and
+        // other fields. Changing it rebuilds the collection from SQLite once, at
+        // the next worker start, so the old documents go away (#6818).
+        CLAUDE_MEM_CHROMA_FACT_MODE: "separate",
         // The server's search by meaning (pgvector): it embeds every observation
         // in process, existing rows in the background at startup. 'true'
         // turns it on and 'false' off. 'auto' turns it on for a new database and
@@ -1638,11 +1704,12 @@ var init_SettingsDefaultsManager = __esm({
               }
             }
           }
-          if (hasPinnedShippedHaiku(flatSettings, settingsPath)) {
+          const pinnedModelAlias = aliasForPinnedShippedModel(flatSettings, settingsPath);
+          if (pinnedModelAlias !== null) {
             const pinnedModel = String(flatSettings.CLAUDE_MEM_MODEL).trim();
             flatSettings = {
               ...flatSettings,
-              CLAUDE_MEM_MODEL: this.DEFAULTS.CLAUDE_MEM_MODEL
+              CLAUDE_MEM_MODEL: pinnedModelAlias
             };
             if (!options.readOnly) {
               try {
@@ -1652,7 +1719,7 @@ var init_SettingsDefaultsManager = __esm({
                   { mode: 384 }
                 );
                 warn(
-                  `[SETTINGS] Migrated Claude model off the pinned ${pinnedModel} to ${this.DEFAULTS.CLAUDE_MEM_MODEL}:`,
+                  `[SETTINGS] Migrated Claude model off the pinned ${pinnedModel} to ${pinnedModelAlias}:`,
                   settingsPath
                 );
               } catch (error62) {
@@ -1772,6 +1839,28 @@ function matchAfterEscapedWhitespace(pattern) {
   const source = pattern.regex.source.replace(/(^|\||\(\?:)\\b/g, `$1${ESCAPED_WHITESPACE_OR_WORD_BOUNDARY}`);
   return { ...pattern, regex: new RegExp(source, pattern.regex.flags) };
 }
+function warnCustomPatternOnce(key, warn) {
+  if (warnedCustomPatterns.has(key)) return;
+  warnedCustomPatterns.add(key);
+  warn();
+}
+function compileCustomPattern(name, source) {
+  const cached2 = customPatternCache.get(source);
+  if (cached2 !== void 0) return cached2;
+  let compiled = null;
+  try {
+    compiled = new RegExp(source, "g");
+  } catch (error62) {
+    warnCustomPatternOnce(`invalid\0${source}`, () => logger.warn(
+      "REDACT",
+      `custom pattern "${name}" is not a valid regex, so nothing is being redacted for it`,
+      { name },
+      error62 instanceof Error ? error62 : new Error(String(error62))
+    ));
+  }
+  customPatternCache.set(source, compiled);
+  return compiled;
+}
 function redactSensitive(input2, config2) {
   if (!config2.enabled || input2.length === 0) {
     return { redacted: input2, counts: {}, oversize: false };
@@ -1788,14 +1877,11 @@ function redactSensitive(input2, config2) {
   const compiledCustom = [];
   for (const cp of config2.customPatterns ?? []) {
     if (!cp.name || cp.name.length === 0) {
-      logger.warn("REDACT", "custom pattern skipped: missing name", void 0, { pattern: cp });
+      warnCustomPatternOnce(`nameless\0${cp.regex}`, () => logger.warn("REDACT", "custom pattern has no name, so nothing is being redacted for it", void 0, { pattern: cp }));
       continue;
     }
-    try {
-      compiledCustom.push({ name: cp.name, regex: new RegExp(cp.regex, "g") });
-    } catch (error62) {
-      logger.warn("REDACT", "custom pattern skipped: invalid regex", { name: cp.name }, error62 instanceof Error ? error62 : new Error(String(error62)));
-    }
+    const regex = compileCustomPattern(cp.name, cp.regex);
+    if (regex) compiledCustom.push({ name: cp.name, regex });
   }
   const allPatterns = [
     ...compiledCustom,
@@ -1816,23 +1902,26 @@ function redactSensitive(input2, config2) {
   return { redacted: working, counts, oversize: false };
 }
 function safeParseCustomPatterns(raw) {
-  if (!raw || raw.trim() === "") return [];
-  try {
-    const parsed = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      logger.warn("REDACT", "CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring");
+  let parsed = raw;
+  if (typeof raw === "string") {
+    if (raw.trim() === "") return [];
+    try {
+      parsed = JSON.parse(raw);
+    } catch (error62) {
+      logger.warn(
+        "REDACT",
+        "failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON",
+        void 0,
+        error62 instanceof Error ? error62 : new Error(String(error62))
+      );
       return [];
     }
-    return parsed.filter((p) => p && typeof p.name === "string" && typeof p.regex === "string");
-  } catch (error62) {
-    logger.warn(
-      "REDACT",
-      "failed to parse CLAUDE_MEM_REDACT_CUSTOM_PATTERNS as JSON",
-      void 0,
-      error62 instanceof Error ? error62 : new Error(String(error62))
-    );
+  }
+  if (!Array.isArray(parsed)) {
+    logger.warn("REDACT", "CLAUDE_MEM_REDACT_CUSTOM_PATTERNS is not a JSON array, ignoring");
     return [];
   }
+  return parsed.filter((p) => p && typeof p.name === "string" && typeof p.regex === "string");
 }
 function loadRedactionConfig(settings2) {
   return {
@@ -1943,7 +2032,7 @@ function redactJsonStrings(value, config2 = getRedactionConfig()) {
   };
   return walk(value);
 }
-var GENERIC_VALUE_CLASS, GENERIC_VALUE, OPTIONAL_QUOTE, BOUNDED_SPACE, BARE_TOKEN_KEY, ESCAPED_QUOTE, STRING_EDGE, ASSIGNMENT_START, LINE_START, LINE_END, GENERIC_TOKEN_REGEX, ESCAPED_WHITESPACE_OR_WORD_BOUNDARY, COOKIE_VALUE_CHAR, BUILTIN_REDACTION_PATTERNS, GENERIC_REDACTION_PATTERNS, MAX_INPUT_CHARS, OVERSIZE_MARKER, cachedConfig, cacheStamp, CACHE_TTL_MS, lastLoadedConfig, warnedUnreadableSettings, BUILTINS_ONLY, REDACTION_REQUESTED_IN_RAW, GENERIC_PASSWORD_KEY, GENERIC_TOKEN_KEY, WHOLE_GENERIC_VALUE, AUTHORIZATION_KEY, KEYED_BEARER_VALUE, KEYED_BASIC_VALUE, AWS_SESSION_TOKEN_KEY, WHOLE_AWS_SESSION_TOKEN_VALUE, AWS_SECRET_KEY_KEY, WHOLE_AWS_SECRET_KEY_VALUE, COOKIE_KEY;
+var GENERIC_VALUE_CLASS, GENERIC_VALUE, OPTIONAL_QUOTE, BOUNDED_SPACE, BARE_TOKEN_KEY, ESCAPED_QUOTE, STRING_EDGE, ASSIGNMENT_START, LINE_START, LINE_END, GENERIC_TOKEN_REGEX, ESCAPED_WHITESPACE_OR_WORD_BOUNDARY, COOKIE_VALUE_CHAR, BUILTIN_REDACTION_PATTERNS, GENERIC_REDACTION_PATTERNS, MAX_INPUT_CHARS, OVERSIZE_MARKER, customPatternCache, warnedCustomPatterns, cachedConfig, cacheStamp, CACHE_TTL_MS, lastLoadedConfig, warnedUnreadableSettings, BUILTINS_ONLY, REDACTION_REQUESTED_IN_RAW, GENERIC_PASSWORD_KEY, GENERIC_TOKEN_KEY, WHOLE_GENERIC_VALUE, AUTHORIZATION_KEY, KEYED_BEARER_VALUE, KEYED_BASIC_VALUE, AWS_SESSION_TOKEN_KEY, WHOLE_AWS_SESSION_TOKEN_VALUE, AWS_SECRET_KEY_KEY, WHOLE_AWS_SECRET_KEY_VALUE, COOKIE_KEY;
 var init_redaction = __esm({
   "src/utils/redaction.ts"() {
     "use strict";
@@ -2147,6 +2236,8 @@ var init_redaction = __esm({
     ];
     MAX_INPUT_CHARS = 1024 * 1024;
     OVERSIZE_MARKER = "<redacted type='oversize'/>";
+    customPatternCache = /* @__PURE__ */ new Map();
+    warnedCustomPatterns = /* @__PURE__ */ new Set();
     cachedConfig = null;
     cacheStamp = 0;
     CACHE_TTL_MS = 5e3;
@@ -2674,10 +2765,11 @@ function pullRequestFrom(command2, response, out, { atEpoch, sourceRef: sourceRe
   const titleText = title?.[1]?.replace(BASH_DOUBLE_QUOTE_ESCAPE, "$1") ?? title?.[2] ?? title?.[3];
   return [{ kind: "pull-request", title: short(titleText) ?? `PR #${url3.split("/").at(-1)}`, url: url3, atEpoch, sourceRef: sourceRef2 }];
 }
-function pullRequestFromGitHubTool(input2, response, { atEpoch, sourceRef: sourceRef2 }) {
+function pullRequestFromGitHubTool(input2, response, { atEpoch, sourceRef: sourceRef2, connector = false }) {
   const repoPart = (value) => typeof value === "string" && /^[\w.-]+$/.test(value);
   const numericId = (value) => typeof value === "string" && /^[1-9]\d*$/.test(value) || Number.isSafeInteger(value) && value > 0;
-  if (!repoPart(input2.owner) || !repoPart(input2.repo)) return [];
+  const [owner, repo] = connector && typeof input2.repository_full_name === "string" ? input2.repository_full_name.split("/") : [input2.owner, input2.repo];
+  if (!repoPart(owner) || !repoPart(repo) || connector && input2.repository_full_name !== `${owner}/${repo}`) return [];
   const refused = (value) => value?.isError === true || value?.is_error === true || value?.error != null || value?.status === "awaiting_user_submission";
   if (refused(response) || refused(response?.structuredContent)) return [];
   const blocks = Array.isArray(response) ? response : response?.content;
@@ -2687,11 +2779,13 @@ function pullRequestFromGitHubTool(input2, response, { atEpoch, sourceRef: sourc
     ...Array.isArray(blocks) ? blocks.filter((block) => block?.type === "text" && typeof block.text === "string").map((block) => parse(block.text)) : []
   ];
   for (const result of candidates) {
-    if (!result || typeof result !== "object" || refused(result) || !numericId(result.id)) continue;
-    const url3 = safeWebUrl(result.html_url ?? result.url);
+    if (!result || typeof result !== "object" || refused(result)) continue;
+    const created = connector ? Number.isSafeInteger(result.number) && result.number > 0 && (result.state === "open" || result.state === "closed") && typeof result.head_sha === "string" && /^[0-9a-f]{40}$/i.test(result.head_sha) && !/^0+$/.test(result.head_sha) : numericId(result.id);
+    if (!created) continue;
+    const url3 = safeWebUrl(connector ? result.url : result.html_url ?? result.url);
     if (!url3) continue;
     const parsed = new URL(url3), path4 = /^\/([\w.-]+)\/([\w.-]+)\/pull\/([1-9]\d*)$/.exec(parsed.pathname);
-    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com" || parsed.port || parsed.search || parsed.hash || !path4 || path4[1].toLowerCase() !== input2.owner.toLowerCase() || path4[2].toLowerCase() !== input2.repo.toLowerCase() || result.number !== void 0 && (!numericId(result.number) || String(result.number) !== path4[3])) continue;
+    if (parsed.protocol !== "https:" || parsed.hostname !== "github.com" || parsed.port || parsed.search || parsed.hash || !path4 || path4[1].toLowerCase() !== owner.toLowerCase() || path4[2].toLowerCase() !== repo.toLowerCase() || result.number !== void 0 && (!numericId(result.number) || String(result.number) !== path4[3])) continue;
     return [{ kind: "pull-request", title: short(result.title ?? input2.title) ?? `PR #${path4[3]}`, url: url3, atEpoch, sourceRef: sourceRef2 }];
   }
   return [];
@@ -2712,13 +2806,16 @@ function productsFromToolUse(call) {
   const input2 = parse(call.tool_input) ?? {}, response = parse(call.tool_response);
   const sourceRef2 = { kind: "tool-use", id: call.id };
   const atEpoch = call.created_at_epoch ?? null;
-  if (GITHUB_PULL_REQUEST_TOOL.test(call.tool_name)) return pullRequestFromGitHubTool(input2, response, { atEpoch, sourceRef: sourceRef2 });
+  if (GITHUB_PULL_REQUEST_TOOL.test(call.tool_name) || call.tool_name === GITHUB_CONNECTOR_PULL_REQUEST_TOOL) {
+    return pullRequestFromGitHubTool(input2, response, { atEpoch, sourceRef: sourceRef2, connector: call.tool_name === GITHUB_CONNECTOR_PULL_REQUEST_TOOL });
+  }
   if (call.tool_name === "Bash" && typeof input2.command === "string") {
     const out = outputText(call, response);
     return [...pullRequestFrom(input2.command, response, out, { atEpoch, sourceRef: sourceRef2 }), ...gitProductsFromCommand(input2.command, response, out, { atEpoch, sourceRef: sourceRef2 })];
   }
   const publisher = PUBLISHING_TOOLS.find((tool) => tool.match.test(call.tool_name));
   if (!publisher || !response) return [];
+  if (response.isError === true || response.is_error === true) return [];
   if (call.tool_name === "Artifact" && (input2.action ?? "publish") !== "publish") return [];
   if (call.tool_name === "Artifact" && input2.asset) return [];
   const urls = [...new Set(urlsIn(response))].filter((url3) => !/\/(?:api|oauth)\//.test(new URL(url3).pathname));
@@ -2907,7 +3004,7 @@ function readProductRecords(read, sinceEpoch, limit = 2e3, { database } = {}) {
     FROM deliverables WHERE created_at_epoch >= ? ORDER BY id DESC LIMIT ?`, [sinceEpoch, limit]);
   return { productCalls, productObservations, productDeliverables };
 }
-var FILE_KINDS, PUBLISHING_TOOLS, GITHUB_PULL_REQUEST_TOOL, WORK_PRODUCT_FIELDS, LEGACY_KINDS, MAX_TITLE, short, GIT_PREFIX, gitPattern, GITHUB_REMOTE, SHA, unquote, matchingCommitSha, BASH_DOUBLE_QUOTE_ESCAPE, productKey, FILE_EXTENSION_PATTERN, PUBLISHING_PRODUCT_PREDICATE, GIT_PRODUCT_PREDICATE, productIndexes;
+var FILE_KINDS, PUBLISHING_TOOLS, GITHUB_PULL_REQUEST_TOOL, GITHUB_CONNECTOR_PULL_REQUEST_TOOL, WORK_PRODUCT_FIELDS, LEGACY_KINDS, MAX_TITLE, short, GIT_OPTION_VALUE, GIT_GLOBAL_OPTION, GIT_PREFIX, gitPattern, GITHUB_REMOTE, SHA, unquote, matchingCommitSha, BASH_DOUBLE_QUOTE_ESCAPE, productKey, FILE_EXTENSION_PATTERN, PUBLISHING_PRODUCT_PREDICATE, GIT_PRODUCT_PREDICATE, productIndexes;
 var init_work_product = __esm({
   "src/services/work-view/work-product.mjs"() {
     "use strict";
@@ -2937,6 +3034,7 @@ var init_work_product = __esm({
       { match: /sites__save_version_and_deploy/, kind: "deployment" }
     ];
     GITHUB_PULL_REQUEST_TOOL = /(?:^|__)create_pull_request$/;
+    GITHUB_CONNECTOR_PULL_REQUEST_TOOL = "mcp__codex_apps__github_create_pull_request";
     WORK_PRODUCT_FIELDS = /* @__PURE__ */ new Set(["work_product", "work_products", "deliverable", "deliverables"]);
     LEGACY_KINDS = { docs_url: "documentation", documentation_url: "documentation", promo_url: "promotion", announcement_url: "promotion", pr_url: "pull-request", deck_url: "deck", artifact_url: "artifact" };
     MAX_TITLE = 140;
@@ -2946,7 +3044,9 @@ var init_work_product = __esm({
       const codePoints = [...text6];
       return codePoints.length > MAX_TITLE ? `${codePoints.slice(0, MAX_TITLE - 1).join("").trimEnd()}\u2026` : text6;
     };
-    GIT_PREFIX = String.raw`(?:^|[;&|(\n])\s*(?:rtk\s+)?(?:\/usr\/bin\/)?git(?:\s+-[Cc]\s+(?:"[^"]*"|'[^']*'|\S+))*\s+`;
+    GIT_OPTION_VALUE = String.raw`(?:"(?:[^"\\]|\\[\s\S])*"|'[^']*'|[^\s"';&|()]+)`;
+    GIT_GLOBAL_OPTION = String.raw`(?:-[Cc]\s+${GIT_OPTION_VALUE}|--no-pager|-P|--no-optional-locks` + String.raw`|--(?:git-dir|work-tree)(?:=|\s+)${GIT_OPTION_VALUE}` + String.raw`|"--(?:git-dir|work-tree)=(?:[^"\\]|\\[\s\S])*"|'--(?:git-dir|work-tree)=[^']*')`;
+    GIT_PREFIX = String.raw`(?:^|[;&|(\n])\s*(?:rtk\s+)?(?:\/usr\/bin\/)?git(?:\s+${GIT_GLOBAL_OPTION})*\s+`;
     gitPattern = (subcommand, flags = "") => new RegExp(GIT_PREFIX + subcommand, flags);
     GITHUB_REMOTE = /^(?:https:\/\/github\.com\/|(?:git@)?github\.com:|ssh:\/\/(?:git@)?(?:github\.com(?::22)?|ssh\.github\.com:443)\/)([\w.-]+)\/([\w.-]+?)(?:\.git)?\/?$/;
     SHA = "[0-9a-f]{7,40}";
@@ -2958,6 +3058,7 @@ var init_work_product = __esm({
     PUBLISHING_PRODUCT_PREDICATE = `(tool_name IN ('Artifact', 'mcp__claude_ai_Notion__notion-create-pages', 'mcp__claude_ai_Claude_Docs__batch', 'mcp__claude_ai_Claude_Docs__create')
   OR tool_name LIKE '%chatgpt_space__create_page' OR tool_name LIKE '%sites__save_version_and_deploy%'
   OR tool_name = 'create_pull_request' OR tool_name GLOB '*__create_pull_request'
+  OR tool_name = '${GITHUB_CONNECTOR_PULL_REQUEST_TOOL}'
   OR (tool_name = 'Bash' AND tool_input LIKE '%gh pr create%'))`;
     GIT_PRODUCT_PREDICATE = `tool_name = 'Bash' AND tool_input LIKE '%git%' AND tool_input NOT LIKE '%gh pr create%'
   AND (tool_input LIKE '%commit%' OR tool_input LIKE '%push%' OR tool_input LIKE '%checkout -b%' OR tool_input LIKE '%switch -c%')`;
@@ -3059,7 +3160,7 @@ function globToRegex(pattern) {
   expanded = expanded.replace(/\\/g, "/");
   let regex = expanded.replace(/[.+^${}()|[\]\\]/g, "\\$&");
   regex = regex.replace(/(^|\/)\*\*(?=\/)/g, "$1<<<GLOBSTAR_DIR>>>").replace(/\*\*/g, "<<<GLOBSTAR>>>").replace(/\*/g, "[^/]*").replace(/\?/g, "[^/]").replace(/<<<GLOBSTAR>>>/g, ".*").replace(/<<<GLOBSTAR_DIR>>>\//g, "(?:.*/)?");
-  return new RegExp(`^${regex}$`, "s");
+  return new RegExp(`^${regex}$`, "su");
 }
 function matchesGlobPattern(rawPattern, normalizedPath, pathBasename) {
   const pattern = rawPattern.replace(/[\\/]+$/, "") || rawPattern;
@@ -3695,17 +3796,28 @@ function buildHumanRequests(view, records2 = {}, { titleCache = {}, ledger = nul
   const flattened = (view.agents ?? []).flatMap((agent) => (agent.work ?? []).map((item) => ({ ...item, agentId: agent.id, agentLabel: agent.label, agentSessionId: agent.sessionId })));
   const subagentIds = new Set((view.agents ?? []).filter((agent) => agent.isSubagent).map((agent) => agent.id));
   const activityPool = /* @__PURE__ */ new Map();
+  const agentsById = /* @__PURE__ */ new Map();
+  const agentsBySession = /* @__PURE__ */ new Map();
+  for (const [order, agent] of (view.agents ?? []).entries()) {
+    if (!agentsById.has(agent.id)) agentsById.set(agent.id, agent);
+    if (!agentsBySession.has(agent.sessionId)) agentsBySession.set(agent.sessionId, []);
+    agentsBySession.get(agent.sessionId).push({ agent, order });
+  }
   for (const agent of view.agents ?? []) for (const activity of agent.activity ?? []) activityPool.set(`${agent.id}:${activity.id}`, { ...activity, agentId: agent.id, agentLabel: agent.label });
   for (const activity of view.recentActivity ?? []) {
-    const agent = (view.agents ?? []).find((candidate) => candidate.id === activity.agentGroupId);
+    const agent = agentsById.get(activity.agentGroupId);
     if (agent) activityPool.set(`${agent.id}:${activity.id}`, { ...activity, agentId: agent.id, agentLabel: agent.label });
+  }
+  const activityByAgent = /* @__PURE__ */ new Map();
+  for (const activity of activityPool.values()) {
+    if (!activityByAgent.has(activity.agentId)) activityByAgent.set(activity.agentId, []);
+    activityByAgent.get(activity.agentId).push(activity);
   }
   function activityFor(items, requestId, limit) {
     const matches = /* @__PURE__ */ new Map();
     for (const item of items) {
       const refs = new Set((item.sourceRefs ?? []).map((ref) => `${ref.kind}:${ref.id}`));
-      for (const activity of activityPool.values()) {
-        if (activity.agentId !== item.agentId) continue;
+      for (const activity of activityByAgent.get(item.agentId) ?? []) {
         const direct = refs.has(activity.id) || activity.sourceRef && refs.has(`${activity.sourceRef.kind}:${activity.sourceRef.id}`);
         const observationForPrompt = activity.kind === "observation" && item.request?.key && activity.requestKey === item.request.key;
         if (direct || observationForPrompt) matches.set(`${activity.agentId}:${activity.id}`, { ...activity, promptRequestKey: activity.requestKey ?? null, requestKey: requestId });
@@ -3839,7 +3951,13 @@ function buildHumanRequests(view, records2 = {}, { titleCache = {}, ledger = nul
   for (const request of requests.values()) {
     const merged = mergeProducts([...recordedProducts.get(request) ?? [], ...request.items.flatMap((item) => item.workProduct ?? [])]);
     request.sourceProductHash = createHash4("sha256").update(canonicalJson(JSON.parse(JSON.stringify(merged)))).digest("hex");
-    request.sourceProductRecordedAtEpoch = merged.every((product) => Number.isFinite(product.atEpoch) && product.atEpoch > 0) ? merged.reduce((latest, product) => Math.max(latest, product.atEpoch), 0) : null;
+    let latestProductEpoch = 0, allProductTimesKnown = true;
+    for (const product of merged) {
+      if (Number.isFinite(product.atEpoch) && product.atEpoch > 0) latestProductEpoch = Math.max(latestProductEpoch, product.atEpoch);
+      else allProductTimesKnown = false;
+    }
+    request.sourceProductRecordedAtEpoch = allProductTimesKnown ? latestProductEpoch : null;
+    request.updatedAtEpoch = Math.max(request.updatedAtEpoch, latestProductEpoch);
     const copies = localFiles ? merged.filter((product) => product.deliverable && product.sourcePath) : [];
     const coverage = new Map(copies.map((copy) => [copy, copyCoversSource(copy, copy.sourcePath)]));
     const covered = (product) => Boolean(product.path) && copies.some((copy) => copy.sourcePath === product.path && coverage.get(copy));
@@ -3852,7 +3970,8 @@ function buildHumanRequests(view, records2 = {}, { titleCache = {}, ledger = nul
     const related = [...relatedIds].flatMap((id) => promptsBySession.get(id) ?? []);
     request.updatedAtEpoch = Math.max(request.updatedAtEpoch, request.original.atEpoch ?? 0, ...related.map((prompt) => prompt.created_at_epoch ?? 0));
     if (!request.agentIds.length) {
-      for (const agent of view.agents ?? []) if (relatedIds.has(agent.sessionId) && !request.agentIds.includes(agent.id)) request.agentIds.push(agent.id);
+      const relatedAgents = [...relatedIds].flatMap((id) => agentsBySession.get(id) ?? []).sort((a, b) => a.order - b.order);
+      for (const { agent } of relatedAgents) if (!request.agentIds.includes(agent.id)) request.agentIds.push(agent.id);
     }
     request.scopeUpdates = related.filter((prompt) => !(request.original.source === "user-prompt" && prompt.id === request.original.sourceId) && requestText(prompt.prompt_text) && (request.original.promptNumber == null || prompt.prompt_number >= request.original.promptNumber)).sort((a, b) => {
       const first = conversationKey(sessions.get(a.session_db_id)) ?? "";
@@ -4094,7 +4213,7 @@ function parseSharedRow(row, localDeviceId2, { redactionReceipt = null } = {}) {
   }
   fail("unknown record type");
 }
-var SHARED_WORK_PREFIX, SHARED_WORK_MAX_VALUE_BYTES, SHARED_WORK_MAX_MANIFEST_BYTES, SHARED_WORK_MAX_ROW_BYTES, SHARED_WORK_MAX_UPDATES, SHARED_WORK_MAX_PARTS, isSharedWorkList, sharedWorkListSql, sharedRecordKey, sharedValueHash, fail, text, hash, bytes, verifiedRedactionReference, verifiedReviewCard, hasVerifiedReviewCardDisclosure, exact, sharedEntryRef;
+var SHARED_WORK_PREFIX, SHARED_WORK_MAX_VALUE_BYTES, SHARED_WORK_MAX_MANIFEST_BYTES, SHARED_WORK_MAX_ROW_BYTES, SHARED_WORK_MAX_UPDATES, SHARED_WORK_MAX_PARTS, isSharedWorkList, sharedWorkListSql, sharedRecordKey, sharedValueHash, AUTO_RESOLVED_KINDS, sharedKindResolvesConflict, fail, text, hash, bytes, verifiedRedactionReference, verifiedReviewCard, hasVerifiedReviewCardDisclosure, exact, sharedEntryRef;
 var init_shared_records = __esm({
   "src/services/work-view/shared-records.mjs"() {
     "use strict";
@@ -4110,6 +4229,8 @@ var init_shared_records = __esm({
   AND substr(${expression}, 12, instr(substr(${expression}, 12), ':') - 1) NOT GLOB '*[^0-9]*')`;
     sharedRecordKey = (kind, key) => canonicalJson([kind, key]);
     sharedValueHash = (kind, key, value, deleted = false) => sha256Base64Url(canonicalJson({ kind, key, value: deleted ? null : value, deleted }));
+    AUTO_RESOLVED_KINDS = /* @__PURE__ */ new Set(["copy", "story"]);
+    sharedKindResolvesConflict = (kind) => AUTO_RESOLVED_KINDS.has(kind);
     fail = (message) => {
       throw new TypeError(`Shared My Work: ${message}`);
     };
@@ -4667,7 +4788,12 @@ var init_my_rules = __esm({
     text3 = (value) => typeof value === "string" ? value.trim() : "";
     count = (value) => typeof value === "number" && Number.isFinite(value) ? value : null;
     quoteCount = (value) => Number.isSafeInteger(value) && value >= 0 ? value : null;
-    shortQuote = (quote2) => quote2.length > MAX_QUOTE_CHARS ? `${quote2.slice(0, MAX_QUOTE_CHARS - 1)}\u2026` : quote2;
+    shortQuote = (quote2) => {
+      if (quote2.length <= MAX_QUOTE_CHARS) return quote2;
+      let end = MAX_QUOTE_CHARS - 1;
+      if (/[\uD800-\uDBFF]/.test(quote2[end - 1]) && /[\uDC00-\uDFFF]/.test(quote2[end])) end -= 1;
+      return `${quote2.slice(0, end)}\u2026`;
+    };
     ruleScopeId = (tier, name) => tier === "everywhere" ? "everywhere" : `${tier}:${name}`;
   }
 });
@@ -4751,7 +4877,11 @@ var init_env_sanitizer = __esm({
       // load those settings, so the flag has to travel with the other proxy vars
       // (#5400). The lowercase spelling matches the http_proxy family.
       "NODE_USE_ENV_PROXY",
-      "node_use_env_proxy"
+      "node_use_env_proxy",
+      // The observer reaches the provider through the same TLS-intercepting proxy
+      // as Claude Code, but does not load the user's settings, so it also needs
+      // the CA bundle that makes that proxy's certificate trusted.
+      "NODE_EXTRA_CA_CERTS"
     ]);
     ENV_PRESERVE = /* @__PURE__ */ new Set([
       "CLAUDE_CODE_OAUTH_TOKEN",
@@ -4798,6 +4928,15 @@ var init_env_sanitizer = __esm({
       "GOOGLE_APPLICATION_CREDENTIALS",
       ...ENV_PROXY_VARS
     ]);
+  }
+});
+
+// src/shared/observed-billing.ts
+var init_observed_billing = __esm({
+  "src/shared/observed-billing.ts"() {
+    "use strict";
+    init_logger();
+    init_atomic_json();
   }
 });
 
@@ -4891,6 +5030,7 @@ var init_EnvManager = __esm({
     init_paths();
     init_atomic_json();
     init_SettingsDefaultsManager();
+    init_observed_billing();
     init_oauth_token();
     init_session_account();
     CREDENTIAL_KEYS = [
@@ -4963,6 +5103,34 @@ var init_cmem_gateway = __esm({
     init_hook_io();
     init_pro_promo();
     init_relayed_text();
+  }
+});
+
+// src/shared/openrouter-endpoint.ts
+function trimmedString(value) {
+  return typeof value === "string" ? value.trim() : "";
+}
+function isPersistedCmemTupleLocked(persistedBaseUrl, env = process.env) {
+  return isCmemGatewayUrl(trimmedString(persistedBaseUrl)) && !Object.prototype.hasOwnProperty.call(env, "CLAUDE_MEM_OPENROUTER_BASE_URL");
+}
+function resolveEffectiveOpenRouterBaseUrl(persistedBaseUrl, configuredBaseUrl, env = process.env) {
+  if (isPersistedCmemTupleLocked(persistedBaseUrl, env)) {
+    return trimmedString(persistedBaseUrl);
+  }
+  const configured = trimmedString(configuredBaseUrl);
+  if (configured) {
+    return configured;
+  }
+  if (Object.prototype.hasOwnProperty.call(env, "CLAUDE_MEM_OPENROUTER_BASE_URL")) {
+    return "";
+  }
+  return trimmedString(env.OPENROUTER_BASE_URL);
+}
+var init_openrouter_endpoint = __esm({
+  "src/shared/openrouter-endpoint.ts"() {
+    "use strict";
+    init_cmem_gateway();
+    init_openrouter_base_url();
   }
 });
 
@@ -5078,10 +5246,10 @@ function jevClient({ url: url3, apiKey, model = null, fetchImpl = fetch }) {
     }
   };
 }
-function jevClientFromSettings(settings2, { credential = (name) => getCredential(name), fetchImpl } = {}) {
+function jevClientFromSettings(settings2, { credential = (name) => getCredential(name), fetchImpl, persistedBaseUrl, env } = {}) {
   if (settings2?.CLAUDE_MEM_PROVIDER !== "openrouter") return null;
   const apiKey = String(settings2.CLAUDE_MEM_OPENROUTER_API_KEY ?? "").trim() || credential("OPENROUTER_API_KEY") || "";
-  const base = String(settings2.CLAUDE_MEM_OPENROUTER_BASE_URL ?? "").trim();
+  const base = resolveEffectiveOpenRouterBaseUrl(persistedBaseUrl ?? "", settings2.CLAUDE_MEM_OPENROUTER_BASE_URL, env);
   if (isCmemGatewayUrl(base)) {
     const url3 = `${base.replace(/\/+$/, "")}/decisions`;
     return apiKey && isKeyAllowedForEndpoint(url3, apiKey) ? jevClient({ url: url3, apiKey, fetchImpl }) : null;
@@ -5092,7 +5260,10 @@ function jevClientFromSettings(settings2, { credential = (name) => getCredential
   return key ? jevClient({ url: OPENROUTER_DECISIONS_URL, apiKey: key, model: JEV_MODEL, fetchImpl }) : null;
 }
 function configuredJudge(settingsPath = USER_SETTINGS_PATH) {
-  const client = jevClientFromSettings(SettingsDefaultsManager.loadFromFile(settingsPath, true, { readOnly: true }));
+  const client = jevClientFromSettings(
+    SettingsDefaultsManager.loadFromFile(settingsPath, true, { readOnly: true }),
+    { persistedBaseUrl: SettingsDefaultsManager.loadFromFile(settingsPath, false, { readOnly: true }).CLAUDE_MEM_OPENROUTER_BASE_URL }
+  );
   return client ? jevJudge(client) : null;
 }
 async function judgeConversation(conversation2, openRequests, judge) {
@@ -5251,6 +5422,7 @@ var init_request_judge = __esm({
     init_EnvManager();
     init_cmem_gateway();
     init_openrouter_base_url();
+    init_openrouter_endpoint();
     init_paths();
     init_SettingsDefaultsManager();
     init_request_groups();
@@ -5289,7 +5461,6 @@ var init_request_judge = __esm({
 import { createRequire } from "node:module";
 import { createHash as createHash6 } from "node:crypto";
 import { readFileSync as readFileSync9, readdirSync, statSync as statSync6 } from "node:fs";
-import { homedir as homedir9 } from "node:os";
 import { join as join11 } from "node:path";
 function placeholders(values2) {
   return values2.map(() => "?").join(",");
@@ -6458,8 +6629,9 @@ var init_request_groups = __esm({
     init_my_rules();
     init_progress_states();
     init_atomic_json();
+    init_data_dir();
     init_request_projection();
-    DATA_DIR2 = process.env.CLAUDE_MEM_DATA_DIR || join11(homedir9(), ".claude-mem");
+    DATA_DIR2 = resolveDataDir();
     LEDGER_DIR = join11(DATA_DIR2, "work-view");
     AGENT_WRITTEN_PROMPTS_FILE = "agent-written-prompts.json";
     DAY_MS2 = 864e5;
@@ -6517,6 +6689,7 @@ import { join as join13 } from "node:path";
 import { existsSync as existsSync6, readFileSync as readFileSync4 } from "node:fs";
 import { homedir as homedir5 } from "node:os";
 import { join as join7 } from "node:path";
+init_data_dir();
 init_expand_home();
 init_hook_constants();
 init_install_port();
@@ -6639,7 +6812,7 @@ function resolveHarnessWorkerUrl() {
   return normalizeWorkerBaseUrl(harnessSetting()("CLAUDE_MEM_WORKER_URL", "")) || resolveHarnessHostPortOrigin();
 }
 function resolveHarnessAuthHeaders(baseUrl = resolveHarnessWorkerUrl()) {
-  const settings2 = readHarnessSettingsFile(dataDirectory());
+  const settings2 = readHarnessSettingsFile(resolveDataDir());
   const token = normalizeLocalApiToken(settings2.CLAUDE_MEM_LOCAL_API_TOKEN);
   if (!token) return {};
   try {
@@ -6890,12 +7063,13 @@ function readAgentRecords(database, { observationLimit = 300, summaryLimit = 100
       return [];
     }
   });
-  const groupedSessions = [];
-  for (let index = 0; index < grouped.length; index += 400) {
-    const chunk = grouped.slice(index, index + 400);
-    groupedSessions.push(...safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => "(?, ?)").join(",")})`, chunk.flat()));
+  const linked = [...new Map([...grouped, ...productDeliverables.map((row) => [row.platform_source, row.content_session_id])].map((pair) => [JSON.stringify(pair), pair])).values()];
+  const linkedSessions = [];
+  for (let index = 0; index < linked.length; index += 400) {
+    const chunk = linked.slice(index, index + 400);
+    linkedSessions.push(...safeRead(database, `SELECT ${columns} FROM sdk_sessions WHERE (platform_source, content_session_id) IN (VALUES ${chunk.map(() => "(?, ?)").join(",")})`, chunk.flat()));
   }
-  for (const session of [...recentAsks, ...groupedSessions]) if (!loaded.has(session.id)) loaded.set(session.id, session);
+  for (const session of [...recentAsks, ...linkedSessions]) if (!loaded.has(session.id)) loaded.set(session.id, session);
   const sessions = withDerivedProjects(database, [...loaded.values()]);
   const sessionIds = sessions.map((session) => session.id);
   const prompts = sessionIds.length ? safeRead(database, `SELECT id, session_db_id, prompt_number, substr(prompt_text, 1, 1200) AS prompt_text, created_at_epoch
@@ -28184,7 +28358,7 @@ function foldSharedRows(items, context, includeHistory, values2, previousValues 
     const current = recordOf(latest);
     heads.set(identity, sameRevision.map(recordOf));
     if (history && latest.kind === "group") history.set(identity, entries.map(recordOf));
-    if (new Set(sameRevision.map((entry) => entry.hash)).size > 1) {
+    if (new Set(sameRevision.map((entry) => entry.hash)).size > 1 && !sharedKindResolvesConflict(latest.kind)) {
       diagnostics.conflicts.push({
         kind: latest.kind,
         key: latest.key,
@@ -28634,20 +28808,22 @@ var SharedLedgerAdapter = class {
           const key = sharedRecordKey(update.kind, update.key);
           if (resolving.size && update.kind === "group" && !resolving.has(key)) return [];
           const existing = shared.records.get(key);
-          if (conflicted.has(key) && !resolving.has(key)) {
+          const autoResolve = sharedKindResolvesConflict(update.kind);
+          if (conflicted.has(key) && !resolving.has(key) && !autoResolve) {
             throw new Error("Shared My Work has a conflicting decision; retained the local file");
           }
-          return [{ ...update, expectedHash: resolving.has(key) ? existing?.hash ?? null : prior.bases[key] ?? null }];
+          return [{ ...update, expectedHash: resolving.has(key) || autoResolve ? existing?.hash ?? null : prior.bases[key] ?? null }];
         });
         for (const key of /* @__PURE__ */ new Set([...prior.keys, ...resolving])) if (!nextKeys.has(key)) {
           const existing = shared.records.get(key);
           if (existing) {
             if (resolving.size && existing.kind === "group" && !resolving.has(key)) continue;
-            if (conflicted.has(key) && !resolving.has(key)) {
+            const autoResolve = sharedKindResolvesConflict(existing.kind);
+            if (conflicted.has(key) && !resolving.has(key) && !autoResolve) {
               if (existing.deleted) continue;
               throw new Error("Shared My Work has a conflicting decision; retained the local file");
             }
-            changes.push({ kind: existing.kind, key: existing.key, deleted: true, expectedHash: resolving.has(key) ? existing.hash : prior.bases[key] ?? null });
+            changes.push({ kind: existing.kind, key: existing.key, deleted: true, expectedHash: resolving.has(key) || autoResolve ? existing.hash : prior.bases[key] ?? null });
           }
         }
         for (const change of changes) {

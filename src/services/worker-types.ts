@@ -2,6 +2,7 @@ import type { MediaManifest } from '../shared/media-contract.js';
 
 import type { Response } from 'express';
 import type { PaidSendBudget } from './worker/paid-send-budget.js';
+import type { TransientRecoveryMessageSource } from './worker/session/TransientRecoveryQueue.js';
 import type { ClaudeCredential } from '../shared/quota-cooldown.js';
 import type { MediaAttachmentRef, MediaFailureDescriptor } from '../shared/media-contract.js';
 
@@ -147,6 +148,28 @@ export interface ActiveSession {
    * Spent, the batch is parked instead of resent.
    */
   paidSendBudget?: PaidSendBudget;
+  /**
+   * Run-scoped paid-send budget for explicit observer recovery runs.
+   * Takes precedence over per-batch budgets (including init, condensation, and
+   * summary turns) and is never replaced when claimed batch heads change.
+   */
+  fixedPaidSendBudget?: PaidSendBudget;
+  /**
+   * True for transient off-map observer recovery sessions that must never touch
+   * SessionManager's live maps/buffer or schedule automatic resumes/fallbacks.
+   */
+  isTransientRecovery?: boolean;
+  /**
+   * Failure reason recorded by GeneratorRunner when a transient recovery
+   * generation exits on a non-budget failure (quota, auth, rate limit,
+   * unavailable, stall, or error).
+   */
+  recoveryFailureReason?: string | null;
+  /**
+   * Isolated RAM-only message source for transient recovery runs, read in
+   * priority by observer providers and ResponseProcessor instead of SessionManager.
+   */
+  transientMessageSource?: TransientRecoveryMessageSource;
   /**
    * The delayed resume a response stall scheduled. Any generator start cancels
    * it and session teardown clears it, so a stale timer never restarts a
@@ -339,6 +362,9 @@ export interface Observation {
   created_at_epoch: number;
   /** Validated `metadata.cmem_media_v1` refs; absent for image-free rows (see media/feed.ts). */
   media?: MediaManifest;
+  /** Privacy-safe tool-error qualification projected from `observations.metadata`. */
+  hasToolError?: boolean;
+  validationIssueCount?: number;
 }
 
 export interface Summary {
