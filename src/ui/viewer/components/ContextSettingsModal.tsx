@@ -186,6 +186,7 @@ export function categoryLabel(section: SettingsSection, keepImages: boolean | nu
 function modelSettingKey(provider: string): SettingKey {
   switch (provider) {
     case 'codex': return 'CLAUDE_MEM_CODEX_MODEL';
+    case 'antigravity': return 'CLAUDE_MEM_ANTIGRAVITY_MODEL';
     case 'gemini': return 'CLAUDE_MEM_GEMINI_MODEL';
     case 'openrouter': return 'CLAUDE_MEM_OPENROUTER_MODEL';
     case 'openai-compatible': return 'CLAUDE_MEM_OPENAI_COMPAT_MODEL';

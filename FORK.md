@@ -56,7 +56,8 @@ Codex 等客户端的 hook 环境里没有 `CLAUDE_CONFIG_DIR`，cob.1 会把它
 | 应用 | 用什么 | 怎么认账号 |
 |---|---|---|
 | Claude Code | `claude` 观察者，只用会话自己 `CLAUDE_CONFIG_DIR` 里的登录 | 请求头 `x-claude-mem-claude-config-dir`（已有） |
-| Codex | `codex` 观察者，只用会话自己 `CODEX_HOME` 里的 ChatGPT 登录 | 新请求头 `x-claude-mem-codex-home`（只有 Codex 的 hook 发；默认 `~/.codex` 发空值）。`codexctl codex --account` 固定账号启动时会设 `CODEX_HOME`，一样能区分 |
+| Codex | `codex` 观察者，只用会话自己 `CODEX_HOME` 里的 ChatGPT 登录 | 请求头 `x-claude-mem-codex-home`（只有 Codex 的 hook 发；默认 `~/.codex` 发空值）。`codexctl codex --account` 固定账号启动时会设 `CODEX_HOME`，一样能区分 |
+| Antigravity CLI (`agy`) | `antigravity` 观察者，通过 `agy --input-format stream-json --output-format stream-json` 只用当前 `agy` OAuth 登录（默认模型 `gemini-4-hydrogen-low`，不消耗 Claude/Codex 额度） | 请求头 `x-claude-mem-antigravity-account`（读取本地 token 的账号邮箱，用于按账号独立冷却，配合 `agy-switch` 切账号隔离） |
 | Gemini CLI | 不跑观察者 | claude-mem 目前没有能用 Gemini CLI 自己登录的观察者（现有 Gemini provider 只认 API key，那不是会话自己的账号） |
 | 其他应用 | 不变，走原来的配置 | — |
 
@@ -72,7 +73,8 @@ Codex 等客户端的 hook 环境里没有 `CLAUDE_CONFIG_DIR`，cob.1 会把它
 | `CodexProvider.ts` / `CodexAppServerClient.ts` | 每个 Codex 账号一个 app-server 池；`hasCodexChatGptLogin(home)` |
 | `quota-cooldown.ts` | `codex` 的额度冷却也按账号（`codex#<CODEX_HOME>`）分开 |
 | `oauth-token.ts` / `context.ts` | 登录失效标记按 Claude 账号分文件（`oauth-stale-<哈希>.marker`），只提示给该账号的 Claude Code 会话；旧的共享 `oauth-stale.marker` 会被删掉 |
-| `session-claude-profile.ts` / `worker-utils.ts` / `hook-command.ts` | hook 进程记下自己是哪个应用；非 Claude Code 的 hook 即使环境里有 `CLAUDE_CONFIG_DIR` 也不上报 Claude 账号 |
+| `session-claude-profile.ts` / `worker-utils.ts` / `hook-command.ts` | hook 进程记下自己是哪个应用；非 Claude Code 的 hook 即使环境里有 `CLAUDE_CONFIG_DIR` 也不上报 Claude 账号；`CLAUDE_MEM_OBSERVER_SUBPROCESS=1` 在 `hookCommand` 入口直接 no-op，防止 `agy` 子进程触发递归 hook |
+| `AntigravityProvider.ts` / `AntigravityCliClient.ts` / `antigravity-account.ts`（新，17.3.2-cob.2） | 原生 `antigravity` 观察者 provider（通过 `agy` 的 `stream-json` 协议按 stdin 传 prompt、合并同上下文观察批次、上限 2 并发）；按账号邮箱隔离冷却；`ContextBuilder.ts` 按应用过滤 SessionStart 告警，AGY/Codex 不再误显 Claude 额度告警 |
 
 关闭：`~/.claude-mem/settings.json` 设 `"CLAUDE_MEM_OWN_ACCOUNT_ONLY": "false"`（或同名环境变量），恢复上游的派发、额度备用和替补凭据。
 测试预加载（`tests/runner-preload.ts`）把它设为 `false`，上游测试照旧测上游行为；`tests/shared/session-account.test.ts` 打开它测本规则。

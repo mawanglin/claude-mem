@@ -1125,6 +1125,10 @@ var init_SettingsDefaultsManager = __esm({
         CLAUDE_MEM_CODEX_MAX_CONCURRENT_AGENTS: "2",
         CLAUDE_MEM_CODEX_OBSERVATION_BATCH_SIZE: "8",
         CLAUDE_MEM_CODEX_OBSERVATION_BATCH_MAX_CHARS: "32000",
+        CLAUDE_MEM_ANTIGRAVITY_MODEL: "gemini-4-hydrogen-low",
+        CLAUDE_MEM_ANTIGRAVITY_PATH: "agy",
+        CLAUDE_MEM_ANTIGRAVITY_OBSERVATION_BATCH_SIZE: "8",
+        CLAUDE_MEM_ANTIGRAVITY_OBSERVATION_BATCH_MAX_CHARS: "32000",
         CLAUDE_MEM_CLAUDE_OBSERVATION_BATCH_SIZE: "1",
         // Queued same-context events per Claude observer prompt (1-32). 1 = one event per prompt.
         CLAUDE_MEM_CLAUDE_AUTH_METHOD: "subscription",
@@ -4960,9 +4964,16 @@ var init_platform_source = __esm({
   }
 });
 
+// src/shared/antigravity-account.ts
+var init_antigravity_account = __esm({
+  "src/shared/antigravity-account.ts"() {
+    "use strict";
+  }
+});
+
 // src/shared/session-account.ts
 import { AsyncLocalStorage as AsyncLocalStorage2 } from "node:async_hooks";
-var codexHomeStorage;
+var codexHomeStorage, antigravityAccountStorage;
 var init_session_account = __esm({
   "src/shared/session-account.ts"() {
     "use strict";
@@ -4970,7 +4981,9 @@ var init_session_account = __esm({
     init_SettingsDefaultsManager();
     init_platform_source();
     init_session_claude_profile();
+    init_antigravity_account();
     codexHomeStorage = new AsyncLocalStorage2();
+    antigravityAccountStorage = new AsyncLocalStorage2();
   }
 });
 

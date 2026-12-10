@@ -7,6 +7,7 @@ import type { GeminiProvider } from '../GeminiProvider.js';
 import type { OpenRouterProvider } from '../OpenRouterProvider.js';
 import { getLastSessionHostCwd, type OpenAICompatProvider } from '../OpenAICompatProvider.js';
 import type { CodexProvider } from '../CodexProvider.js';
+import type { AntigravityProvider } from '../AntigravityProvider.js';
 import type { SessionCompletionHandler } from './SessionCompletionHandler.js';
 import {
   recordCmemFallbackIfEligible,
@@ -70,6 +71,8 @@ export interface GeneratorRunnerDependencies {
   codexAgent?: CodexProvider;
   /** Absent only in harnesses that never select openai-compatible. */
   openAICompatAgent?: OpenAICompatProvider;
+  /** Absent only in harnesses that never select Antigravity. */
+  antigravityAgent?: AntigravityProvider;
   workerService: WorkerService;
   completionHandler: SessionCompletionHandler;
   ensureGeneratorRunning: (sessionDbId: number, source: string) => Promise<void>;
@@ -159,7 +162,7 @@ export async function startGeneratorWithProvider(
   deps: GeneratorRunnerDependencies,
   options?: { disableResume?: boolean },
 ): Promise<void> {
-  const { sessionManager, sdkAgent, geminiAgent, openRouterAgent, codexAgent, openAICompatAgent, workerService,
+  const { sessionManager, sdkAgent, geminiAgent, openRouterAgent, codexAgent, openAICompatAgent, antigravityAgent, workerService,
     completionHandler, ensureGeneratorRunning, maybeSelfHealStaleClaudeSpawn } = deps;
   if (!session) return;
   const disableResume = Boolean(options?.disableResume || session.isTransientRecovery);
@@ -190,22 +193,26 @@ export async function startGeneratorWithProvider(
 
   const agent = provider === 'codex'
     ? codexAgent
-    : provider === 'openrouter'
-      ? openRouterAgent
-      : provider === 'gemini'
-        ? geminiAgent
-        : provider === 'openai-compatible'
-          ? openAICompatAgent
-          : sdkAgent;
+    : provider === 'antigravity'
+      ? antigravityAgent
+      : provider === 'openrouter'
+        ? openRouterAgent
+        : provider === 'gemini'
+          ? geminiAgent
+          : provider === 'openai-compatible'
+            ? openAICompatAgent
+            : sdkAgent;
   const agentName = provider === 'codex'
     ? 'Codex'
-    : provider === 'openrouter'
-      ? 'OpenRouter'
-      : provider === 'gemini'
-        ? 'Gemini'
-        : provider === 'openai-compatible'
-          ? 'OpenAI-compatible'
-          : 'Claude SDK';
+    : provider === 'antigravity'
+      ? 'Antigravity'
+      : provider === 'openrouter'
+        ? 'OpenRouter'
+        : provider === 'gemini'
+          ? 'Gemini'
+          : provider === 'openai-compatible'
+            ? 'OpenAI-compatible'
+            : 'Claude SDK';
   if (!agent) throw new Error(`${agentName} provider is not configured`);
 
   const actualQueueDepth = session.transientMessageSource

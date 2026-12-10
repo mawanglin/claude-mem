@@ -34,7 +34,13 @@ import { killProcessTree } from "./kill-process-tree.js";
 import { writeJsonFileAtomic } from "./atomic-json.js";
 import { findMissingPluginDependencies } from "./plugin-dependency-closure.js";
 import { CLAUDE_CONFIG_DIR_HEADER, ownClaudeConfigDirHeaderValue } from "./session-claude-profile.js";
-import { CODEX_HOME_HEADER, hookHostPlatform, ownCodexHomeHeaderValue } from "./session-account.js";
+import {
+  ANTIGRAVITY_ACCOUNT_HEADER,
+  CODEX_HOME_HEADER,
+  hookHostPlatform,
+  ownAntigravityAccountHeaderValue,
+  ownCodexHomeHeaderValue,
+} from "./session-account.js";
 import {
   AUTO_UPDATE_STATE_FILENAME,
   readAutoUpdateStateFile,
@@ -605,13 +611,15 @@ export function workerHttpRequest(
   const baseInit: RequestInit = { method };
   // Fork (Cob): name this process's Claude account so the worker bills the
   // session's observer to it (session-claude-profile.ts). A caller's own value wins.
-  // A Codex hook names its CODEX_HOME the same way (session-account.ts).
+  // Codex and Antigravity hooks name their own accounts the same way (session-account.ts).
   const claudeConfigDir = ownClaudeConfigDirHeaderValue(process.env, hookHostPlatform());
   const codexHome = ownCodexHomeHeaderValue();
-  if (claudeConfigDir !== undefined || codexHome !== undefined || options.headers) {
+  const antigravityAccount = ownAntigravityAccountHeaderValue();
+  if (claudeConfigDir !== undefined || codexHome !== undefined || antigravityAccount !== undefined || options.headers) {
     baseInit.headers = {
       ...(claudeConfigDir !== undefined ? { [CLAUDE_CONFIG_DIR_HEADER]: claudeConfigDir } : {}),
       ...(codexHome !== undefined ? { [CODEX_HOME_HEADER]: codexHome } : {}),
+      ...(antigravityAccount !== undefined ? { [ANTIGRAVITY_ACCOUNT_HEADER]: antigravityAccount } : {}),
       ...(options.headers ?? {}),
     };
   }

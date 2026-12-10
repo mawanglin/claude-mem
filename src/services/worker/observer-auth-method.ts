@@ -33,6 +33,8 @@ export function describeObserverAuthMethod(provider: string, settings?: Settings
   switch (provider) {
     case 'codex':
       return 'Codex CLI subscription';
+    case 'antigravity':
+      return 'Antigravity CLI OAuth';
     case 'gemini':
       return 'Gemini API key';
     case 'openrouter': {

@@ -623,6 +623,7 @@ function legacyQuotaProviderName(provider: string, auth?: string): string {
     case 'openrouter': return 'OpenRouter';
     case 'gemini': return 'Gemini';
     case 'codex': return 'Codex';
+    case 'antigravity': return 'Antigravity';
     case 'openai-compatible': return 'your OpenAI-compatible endpoint';
     case 'cmem-gateway': return 'cmem.ai';
     default: return 'your memory provider';

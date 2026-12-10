@@ -65,6 +65,7 @@ import {
   renderObserverQuotaCooldownNotice,
 } from '../../shared/observer-health.js';
 import { cooldownAppliesToCurrentAccount, isOtherActiveSessionScopeHold } from '../../shared/quota-cooldown.js';
+import { ownAccountProviderFor } from '../../shared/session-account.js';
 import { readSyncHealth, renderSyncHealthWarning } from '../../shared/sync-health.js';
 import { resolveRuntimeContext, type ServerRuntimeContext } from '../hooks/runtime-selector.js';
 import { fetchServerContextRows, type ServerContextRows } from './ServerContextRows.js';
@@ -303,8 +304,12 @@ function paintRed(text: string): string {
  * (buildAgentContextOutput) and the terminal preview above it
  * (prependObserverHealthWarning).
  */
-export function withObserverHealthWarning(text: string, forHuman: boolean = false): string {
-  return appendObserverHealthWarning(observerHealthWarning(forHuman), text);
+export function withObserverHealthWarning(
+  text: string,
+  forHuman: boolean = false,
+  platformSource?: string,
+): string {
+  return appendObserverHealthWarning(observerHealthWarning(forHuman, platformSource), text);
 }
 
 /**
@@ -315,8 +320,13 @@ export function withObserverHealthWarning(text: string, forHuman: boolean = fals
  * render repeatedly, and `readObserverHealth` touches state: re-reading it per
  * reduction would let the measured length change under the loop.
  */
-export function observerHealthWarning(forHuman: boolean = false): string {
+export function observerHealthWarning(forHuman: boolean = false, platformSource?: string): string {
   const health = readObserverHealth();
+  // Fork (Cob): an own-account app session only sees warnings for its own provider,
+  // never a quota/auth pause from another app (e.g. Claude 97% pause shown in AGY/Codex).
+  const ownProvider = platformSource ? ownAccountProviderFor(platformSource) : undefined;
+  const matchesOwnProvider = (provider: string | null | undefined): boolean =>
+    ownProvider === undefined ? true : ownProvider !== null && provider === ownProvider;
   // The structured quota notice knows whether the main provider or its backup
   // is saving, so it supersedes the failure that armed that hold, including
   // when the notice is silent. Unrelated failures still get their own banner.
@@ -328,7 +338,8 @@ export function observerHealthWarning(forHuman: boolean = false): string {
   const mirrored = health?.quotaCooldown;
   const cooldown = mirrored?.notice
     ? { ...mirrored, notice: { ...mirrored.notice, holds: mirrored.notice.holds.filter(hold =>
-      cooldownAppliesToCurrentAccount({
+      matchesOwnProvider(hold.provider)
+      && cooldownAppliesToCurrentAccount({
         provider: hold.provider,
         profile: hold.profile ?? mirrored.profile,
         scope: hold.scope ?? mirrored.scope,
@@ -336,14 +347,14 @@ export function observerHealthWarning(forHuman: boolean = false): string {
     : mirrored;
   let notice: string | null = null;
   if (health && isObserverQuotaCooldownActive(health) && cooldown
-    && (cooldown.notice ? cooldown.notice.holds.length > 0 : cooldownAppliesToCurrentAccount(cooldown))
+    && (cooldown.notice ? cooldown.notice.holds.length > 0 : matchesOwnProvider(cooldown.provider) && cooldownAppliesToCurrentAccount(cooldown))
     && (!isObserverUnhealthy(health) || (cooldown.notice && (isQuotaFailure(health) || isQuotaGuardPause(health))))) {
     notice = renderObserverQuotaCooldownNotice({ ...health, quotaCooldown: cooldown });
-  } else if (isObserverUnhealthy(health)) {
+  } else if (isObserverUnhealthy(health) && matchesOwnProvider(health?.lastErrorProvider)) {
     notice = renderObserverHealthWarning(health, Date.now(), readWorkerStartedAtMs());
   }
   const sessionScopedHoldCount = (mirrored?.sessionScopedHolds ?? [])
-    .filter((h) => h.until > Date.now() && isOtherActiveSessionScopeHold(h))
+    .filter((h) => h.until > Date.now() && matchesOwnProvider(h.provider) && isOtherActiveSessionScopeHold(h))
     .length;
   if (sessionScopedHoldCount > 0) {
     const infoLine = `ℹ Observer: ${sessionScopedHoldCount} session model scope(s) currently in quota cooldown (other models continue normally).`;
@@ -383,7 +394,7 @@ export function healthWarningForContext(
   forHuman: boolean = false
 ): string {
   if (input?.includeHealthWarning === false) return '';
-  return observerHealthWarning(forHuman);
+  return observerHealthWarning(forHuman, input?.platformSource);
 }
 
 function appendObserverHealthWarning(warning: string, text: string): string {

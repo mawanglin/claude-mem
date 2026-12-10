@@ -1,4 +1,4 @@
-export const SELECTABLE_PROVIDERS = ['claude', 'gemini', 'openrouter', 'codex', 'openai-compatible'] as const;
+export const SELECTABLE_PROVIDERS = ['claude', 'gemini', 'openrouter', 'codex', 'openai-compatible', 'antigravity'] as const;
 export type SelectableProvider = typeof SELECTABLE_PROVIDERS[number];
 
 /** Valid values of CLAUDE_MEM_CLAUDE_AUTH_METHOD. */

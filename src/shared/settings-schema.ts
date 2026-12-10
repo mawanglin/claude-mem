@@ -45,6 +45,7 @@ export const PROVIDER_LABELS: Record<SelectableProvider, string> = {
   openrouter: 'OpenRouter / claude-mem observer',
   codex: 'Codex (uses your ChatGPT subscription)',
   'openai-compatible': 'OpenAI-compatible endpoint',
+  antigravity: 'Antigravity (uses your Antigravity CLI login)',
 };
 
 const claudeAuthLabels: Record<ClaudeAuthMethod, string> = {
@@ -122,6 +123,8 @@ export const SETTINGS_SCHEMA = {
     'Optional model available through your Codex subscription; leave empty for the Codex default. Run codex login before starting the worker.', text, { visibleFor: ['codex'] }),
   CLAUDE_MEM_CODEX_REASONING_EFFORT: field('record-and-summarize', "Codex reasoning effort",
     "Choose how much reasoning Codex uses. Leave blank for its default.", { kind: 'select', options: efforts(CODEX_REASONING_EFFORTS, 'Default') }, { visibleFor: ['codex'] }),
+  CLAUDE_MEM_ANTIGRAVITY_MODEL: field('record-and-summarize', 'Antigravity Model',
+    'Optional model available through Antigravity CLI (`agy models`). Defaults to gemini-4-hydrogen-low.', text, { visibleFor: ['antigravity'] }),
   CLAUDE_MEM_GEMINI_API_KEY: field('record-and-summarize', "Gemini API Key",
     "Your Google AI Studio API key (or set GEMINI_API_KEY env var)", secret, { visibleFor: ['gemini'], secret: true }),
   CLAUDE_MEM_GEMINI_MODEL: field('record-and-summarize', 'Gemini Model',

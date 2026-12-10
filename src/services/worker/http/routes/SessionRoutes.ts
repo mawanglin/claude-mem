@@ -15,6 +15,7 @@ import { GeminiProvider } from '../../GeminiProvider.js';
 import { OpenRouterProvider } from '../../OpenRouterProvider.js';
 import { OpenAICompatProvider, getLastSessionHostCwd } from '../../OpenAICompatProvider.js';
 import type { CodexProvider } from '../../CodexProvider.js';
+import type { AntigravityProvider } from '../../AntigravityProvider.js';
 import { claudeQuotaStandIn } from '../../../../shared/claude-fallback-readiness.js';
 import { getSelectedProvider, recordCmemFallbackIfEligible, releaseCmemGatewayProbe, selectProviderForGenerator, type SelectableProvider } from '../../provider-dispatch.js';
 import type { WorkerService } from '../../../worker-service.js';
@@ -64,13 +65,18 @@ import {
   sessionClaudeProfileFor,
 } from '../../../../shared/session-claude-profile.js';
 import {
+  ANTIGRAVITY_ACCOUNT_HEADER,
   CODEX_HOME_HEADER,
+  noteSessionAntigravityAccount,
   noteSessionCodexHome,
   ownAccountProviderFor,
+  runWithSessionAntigravityAccount,
   runWithSessionCodexHome,
+  sessionAntigravityAccountFor,
   sessionCodexHomeFor,
 } from '../../../../shared/session-account.js';
 import { hasCodexChatGptLogin } from '../../CodexAppServerClient.js';
+import { hasAntigravityLogin } from '../../../../shared/antigravity-account.js';
 import {
   canAttemptClaudeCliSelfHeal,
   recordClaudeCliSelfHealAttempt,
@@ -144,6 +150,7 @@ export class SessionRoutes extends BaseRouteHandler {
     private codexAgent?: CodexProvider,
     // After codexAgent, so every existing positional caller keeps its argument order.
     private openAICompatAgent?: OpenAICompatProvider,
+    private antigravityAgent?: AntigravityProvider,
   ) {
     super();
     this.sessionManager.setTelegramWrapupFormatter?.(this.formatTelegramWrapup);
@@ -210,6 +217,9 @@ export class SessionRoutes extends BaseRouteHandler {
           return await this.codexAgent.formatTelegramWrapup(
             input, activeModelId === 'codex-default' ? undefined : activeModelId,
           );
+        case 'antigravity':
+          if (!this.antigravityAgent) throw new Error('Antigravity provider is not available');
+          return await this.antigravityAgent.formatTelegramWrapup(input, activeModelId);
         case 'gemini':
           return await this.geminiAgent.formatTelegramWrapup(input, activeModelId);
         case 'openrouter':
@@ -280,12 +290,15 @@ export class SessionRoutes extends BaseRouteHandler {
     return sessionIds.length;
   }
 
-  /** Run `fn` under the Claude and Codex account of the process that captured this session. */
+  /** Run `fn` under the Claude, Codex, and Antigravity account of the process that captured this session. */
   private runInSessionAccount<T>(sessionDbId: number, fn: () => T): T {
     const contentSessionId = this.sessionManager.getSession(sessionDbId)?.contentSessionId;
     return runWithSessionClaudeProfile(
       sessionClaudeProfileFor(contentSessionId),
-      () => runWithSessionCodexHome(sessionCodexHomeFor(contentSessionId), fn),
+      () => runWithSessionCodexHome(
+        sessionCodexHomeFor(contentSessionId),
+        () => runWithSessionAntigravityAccount(sessionAntigravityAccountFor(contentSessionId), fn),
+      ),
     );
   }
 
@@ -305,6 +318,9 @@ export class SessionRoutes extends BaseRouteHandler {
       const home = sessionCodexHomeFor(session.contentSessionId);
       if (!home) return 'the session did not name its Codex account';
       if (!hasCodexChatGptLogin(home)) return `the Codex account in ${home} is not logged in with ChatGPT`;
+    }
+    if (provider === 'antigravity') {
+      if (!hasAntigravityLogin()) return 'Antigravity CLI is not logged in';
     }
     return null;
   }
@@ -734,6 +750,7 @@ export class SessionRoutes extends BaseRouteHandler {
       openRouterAgent: this.openRouterAgent,
       codexAgent: this.codexAgent,
       openAICompatAgent: this.openAICompatAgent,
+      antigravityAgent: this.antigravityAgent,
       workerService: this.workerService,
       completionHandler: this.completionHandler,
       ensureGeneratorRunning: (id, trigger) => this.ensureGeneratorRunning(id, trigger),
@@ -893,6 +910,7 @@ export class SessionRoutes extends BaseRouteHandler {
     const platformSource = this.getPlatformSourceFromRequest(req);
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
     noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
+    noteSessionAntigravityAccount(contentSessionId, req.headers?.[ANTIGRAVITY_ACCOUNT_HEADER]);
 
     const result = await ingestObservation({
       contentSessionId,
@@ -931,6 +949,7 @@ export class SessionRoutes extends BaseRouteHandler {
     const { contentSessionId, last_assistant_message, agentId, observedModel, observedBilling, cwd } = req.body;
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
     noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
+    noteSessionAntigravityAccount(contentSessionId, req.headers?.[ANTIGRAVITY_ACCOUNT_HEADER]);
     const outcome = await ingestSummarize({
       contentSessionId,
       platformSource: this.getPlatformSourceFromRequest(req),
@@ -975,6 +994,7 @@ export class SessionRoutes extends BaseRouteHandler {
     const { contentSessionId, observerModel, observerProvider } = req.body;
     noteSessionClaudeProfile(contentSessionId, req.headers?.[CLAUDE_CONFIG_DIR_HEADER]);
     noteSessionCodexHome(contentSessionId, req.headers?.[CODEX_HOME_HEADER]);
+    noteSessionAntigravityAccount(contentSessionId, req.headers?.[ANTIGRAVITY_ACCOUNT_HEADER]);
 
     const rawPrompt = typeof req.body.prompt === 'string' ? req.body.prompt : undefined;
     const platformSource = this.getPlatformSourceFromRequest(req);

@@ -43,7 +43,8 @@ import { paths } from './paths.js';
 import { logger } from '../utils/logger.js';
 import { resolveConfigDirProfileKey } from './EnvManager.js';
 import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
-import { currentSessionCodexHome, defaultCodexHome, ownAccountOnly } from './session-account.js';
+import { currentSessionAntigravityAccount, currentSessionCodexHome, defaultCodexHome, ownAccountOnly } from './session-account.js';
+import { readAntigravityAccountEmail } from './antigravity-account.js';
 import {
   clearObserverQuotaCooldown,
   recordObserverQuotaCooldown,
@@ -53,7 +54,7 @@ import {
   type ObserverQuotaReason,
 } from './observer-health.js';
 
-export type QuotaProvider = 'claude' | 'gemini' | 'openrouter' | 'codex' | 'openai-compatible' | 'cmem-gateway';
+export type QuotaProvider = 'claude' | 'gemini' | 'openrouter' | 'codex' | 'openai-compatible' | 'antigravity' | 'cmem-gateway';
 
 /** The credential a Claude run billed: an ANTHROPIC_API_KEY, or the Claude Code login. */
 export type ClaudeCredential = 'api-key' | 'subscription';
@@ -196,6 +197,7 @@ function resolveProviderScope(provider: QuotaProvider, ctx?: ProviderScopeContex
 function currentAccountProfile(provider: QuotaProvider | string): string | undefined {
   if (provider === 'claude') return resolveClaudeProfile();
   if (provider === 'codex' && ownAccountOnly()) return currentSessionCodexHome() ?? resolve(process.env.CODEX_HOME || defaultCodexHome());
+  if (provider === 'antigravity' && ownAccountOnly()) return currentSessionAntigravityAccount() ?? readAntigravityAccountEmail() ?? 'default';
   return undefined;
 }
 

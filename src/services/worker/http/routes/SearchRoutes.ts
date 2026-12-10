@@ -631,7 +631,7 @@ export class SearchRoutes extends BaseRouteHandler {
     const { projects, platformSource, forHuman, full } = request;
     // Health banners change with time, and a prior reply is chosen for the
     // session that asked: a block that may carry either is served live only.
-    const cacheable = !request.includePriorMessage && observerHealthWarning(false) === '';
+    const cacheable = !request.includePriorMessage && observerHealthWarning(false, platformSource) === '';
 
     // The agent's open to-do lists and working state go in every answer this
     // route gives a session, the welcome hint included: in the memory block
@@ -668,7 +668,7 @@ export class SearchRoutes extends BaseRouteHandler {
         // A project with zero observations is exactly where a failing observer
         // hides: without this the health warning (applied inside
         // generateContextWithStats) never reached the user this early-return serves.
-        return { body: withWorkState(withObserverHealthWarning(hintBody, forHuman)), stats: null, cacheable };
+        return { body: withWorkState(withObserverHealthWarning(hintBody, forHuman, platformSource)), stats: null, cacheable };
       }
     }
 

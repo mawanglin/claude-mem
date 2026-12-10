@@ -1,0 +1,298 @@
+import { spawn, type ChildProcess } from 'child_process';
+import { mkdirSync } from 'fs';
+import { tmpdir } from 'os';
+import { join } from 'path';
+import { killProcessTree } from '../../shared/kill-process-tree.js';
+import {
+  CLAUDE_MEM_OBSERVER_SUBPROCESS_ENV,
+  antigravityTokenFilePath,
+  hasAntigravityLogin,
+  readAntigravityAccountEmail,
+} from '../../shared/antigravity-account.js';
+import type { ObserverUsageSample } from './observer-usage.js';
+
+export {
+  CLAUDE_MEM_OBSERVER_SUBPROCESS_ENV,
+  antigravityTokenFilePath,
+  hasAntigravityLogin,
+  readAntigravityAccountEmail,
+};
+
+export const ANTIGRAVITY_SETUP_REQUIRED_CODE = 'antigravity_setup_required';
+export const ANTIGRAVITY_NO_RESPONSE_CODE = 'antigravity_no_response';
+export const ANTIGRAVITY_MALFORMED_OUTPUT_CODE = 'antigravity_malformed_output';
+
+const MAX_STDERR_BYTES = 64 * 1024;
+const OBSERVER_CWD_NAME = 'claude-mem-agy-observer';
+
+export interface AntigravityTurnOptions {
+  agyPath: string;
+  model: string;
+  prompt: string;
+  timeoutMs: number;
+  signal?: AbortSignal;
+  beforeSend?: () => void;
+  onFailure?: (error: unknown) => void;
+  onUsage?: (sample: ObserverUsageSample, servedModel: string | undefined) => void;
+}
+
+export interface AntigravityTurnResult {
+  content: string;
+  tokensUsed?: number;
+  inputTokens?: number;
+  outputTokens?: number;
+  cachedInputTokens?: number;
+  servedModel?: string;
+}
+
+interface AntigravityStreamResultPayload {
+  conversation_id?: string;
+  status?: string;
+  response?: string;
+  error?: string;
+  finished_reason?: string;
+  usage?: {
+    input_tokens?: number;
+    output_tokens?: number;
+    thinking_tokens?: number;
+    cache_read_tokens?: number;
+    total_tokens?: number;
+  };
+}
+
+interface AntigravityStreamEvent {
+  event?: string;
+  init?: { model?: string };
+  result?: AntigravityStreamResultPayload;
+}
+
+function ensureObserverCwd(): string {
+  const dir = join(tmpdir(), OBSERVER_CWD_NAME);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+function buildObserverChildEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    [CLAUDE_MEM_OBSERVER_SUBPROCESS_ENV]: '1',
+    CLAUDE_MEM_DISABLE_TOOL_HOOKS: '1',
+    CLAUDE_MEM_DISABLE_SUMMARY: '1',
+  };
+}
+
+function appendBoundedTail(current: string, chunk: string): string {
+  const combined = current + chunk;
+  return combined.length > MAX_STDERR_BYTES ? combined.slice(-MAX_STDERR_BYTES) : combined;
+}
+
+function createCodedError(message: string, code: string): Error & { code: string } {
+  const err = new Error(message) as Error & { code: string };
+  err.code = code;
+  return err;
+}
+
+/**
+ * Spawns one isolated `agy` print-mode stream-json turn and collects its final
+ * structured `result` event. Prompts flow over stdin so large observation
+ * batches never hit command-line length limits or appear in process lists.
+ */
+export class AntigravityCliClient {
+  private readonly activeChildren = new Set<ChildProcess>();
+
+  async close(): Promise<void> {
+    const children = [...this.activeChildren];
+    this.activeChildren.clear();
+    await Promise.allSettled(children.map(child => this.terminateChild(child)));
+  }
+
+  private async terminateChild(child: ChildProcess): Promise<void> {
+    if (child.exitCode !== null || child.killed) return;
+    if (child.pid) {
+      try {
+        await killProcessTree(child.pid);
+        return;
+      } catch {
+        // Fall through to direct signals.
+      }
+    }
+    try { child.kill('SIGTERM'); } catch { /* already gone */ }
+    setTimeout(() => {
+      if (child.exitCode === null) {
+        try { child.kill('SIGKILL'); } catch { /* already gone */ }
+      }
+    }, 1000).unref();
+  }
+
+  async runTurn(options: AntigravityTurnOptions): Promise<AntigravityTurnResult> {
+    options.beforeSend?.();
+    options.signal?.throwIfAborted();
+
+    const args: string[] = [];
+    if (options.model) {
+      args.push('--model', options.model);
+    }
+    args.push(
+      '--disable-slash-commands',
+      '--input-format', 'stream-json',
+      '--output-format', 'stream-json',
+    );
+
+    const cwd = ensureObserverCwd();
+    const env = buildObserverChildEnv();
+
+    try {
+      return await this.executeChild(options.agyPath, args, cwd, env, options);
+    } catch (error) {
+      if (!options.signal?.aborted) {
+        options.onFailure?.(error);
+      }
+      throw error;
+    }
+  }
+
+  private executeChild(
+    agyPath: string,
+    args: string[],
+    cwd: string,
+    env: NodeJS.ProcessEnv,
+    options: AntigravityTurnOptions,
+  ): Promise<AntigravityTurnResult> {
+    return new Promise((resolve, reject) => {
+      let settled = false;
+      let stdoutBuf = '';
+      let stderrTail = '';
+      let initModel: string | undefined;
+      let finalResult: AntigravityStreamResultPayload | undefined;
+      let timedOut = false;
+
+      const child = spawn(agyPath, args, {
+        cwd,
+        env,
+        stdio: ['pipe', 'pipe', 'pipe'],
+        windowsHide: true,
+      });
+      this.activeChildren.add(child);
+
+      const finish = (fn: () => void) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        options.signal?.removeEventListener('abort', onAbort);
+        this.activeChildren.delete(child);
+        fn();
+      };
+
+      const onAbort = () => {
+        void this.terminateChild(child);
+        finish(() => reject(options.signal?.reason ?? new DOMException('Aborted', 'AbortError')));
+      };
+      if (options.signal) {
+        if (options.signal.aborted) {
+          onAbort();
+          return;
+        }
+        options.signal.addEventListener('abort', onAbort, { once: true });
+      }
+
+      const timer = setTimeout(() => {
+        timedOut = true;
+        void this.terminateChild(child);
+        finish(() => reject(new Error(`Antigravity CLI timed out after ${options.timeoutMs}ms`)));
+      }, options.timeoutMs);
+      timer.unref();
+
+      const processLine = (line: string) => {
+        const trimmed = line.trim();
+        if (!trimmed.startsWith('{')) return;
+        try {
+          const parsed = JSON.parse(trimmed) as AntigravityStreamEvent;
+          if (parsed.event === 'init' && typeof parsed.init?.model === 'string' && parsed.init.model.trim()) {
+            initModel = parsed.init.model.trim();
+          } else if (parsed.event === 'result' && parsed.result && typeof parsed.result === 'object') {
+            finalResult = parsed.result;
+          }
+        } catch {
+          // Ignore non-JSON diagnostic lines on stdout.
+        }
+      };
+
+      child.stdout?.setEncoding('utf-8');
+      child.stdout?.on('data', (chunk: string) => {
+        stdoutBuf += chunk;
+        let idx = stdoutBuf.indexOf('\n');
+        while (idx !== -1) {
+          processLine(stdoutBuf.slice(0, idx));
+          stdoutBuf = stdoutBuf.slice(idx + 1);
+          idx = stdoutBuf.indexOf('\n');
+        }
+      });
+
+      child.stderr?.setEncoding('utf-8');
+      child.stderr?.on('data', (chunk: string) => {
+        stderrTail = appendBoundedTail(stderrTail, chunk);
+      });
+
+      child.on('error', (error: NodeJS.ErrnoException) => {
+        const err = error.code === 'ENOENT'
+          ? createCodedError(`Antigravity CLI executable not found (${agyPath}): ${error.message}`, 'ENOENT')
+          : error;
+        finish(() => reject(err));
+      });
+
+      child.on('close', (code, exitSignal) => {
+        if (stdoutBuf.trim()) processLine(stdoutBuf);
+        if (settled || timedOut) return;
+
+        if (finalResult) {
+          const status = String(finalResult.status ?? '').toUpperCase();
+          if (status === 'ERROR' || finalResult.error) {
+            const msg = finalResult.error || stderrTail.trim() || `Antigravity CLI returned status=${status}`;
+            finish(() => reject(new Error(msg)));
+            return;
+          }
+          const usage = finalResult.usage;
+          const servedModel = initModel || options.model || undefined;
+          if (usage && options.onUsage) {
+            options.onUsage({
+              inputTokens: usage.input_tokens ?? 0,
+              outputTokens: usage.output_tokens ?? 0,
+              cachedInputTokens: usage.cache_read_tokens ?? 0,
+            }, servedModel);
+          }
+          const responseText = typeof finalResult.response === 'string' ? finalResult.response : '';
+          if (responseText.trim() === '' && code !== 0) {
+            finish(() => reject(new Error(stderrTail.trim() || `Antigravity CLI exited with code ${code}`)));
+            return;
+          }
+          if (responseText.trim() === '') {
+            finish(() => reject(createCodedError('Antigravity CLI completed without a response', ANTIGRAVITY_NO_RESPONSE_CODE)));
+            return;
+          }
+          finish(() => resolve({
+            content: responseText,
+            inputTokens: usage?.input_tokens,
+            outputTokens: usage?.output_tokens,
+            cachedInputTokens: usage?.cache_read_tokens,
+            tokensUsed: usage?.total_tokens,
+            servedModel,
+          }));
+          return;
+        }
+
+        const err = new Error(
+          `Antigravity CLI exited with code ${String(code)} signal ${String(exitSignal)}${stderrTail.trim() ? `: ${stderrTail.trim()}` : ''}`,
+        ) as Error & { exitSignal?: string | null };
+        err.exitSignal = exitSignal;
+        finish(() => reject(err));
+      });
+
+      const payload = JSON.stringify({
+        event: 'user',
+        message: { role: 'user', content: options.prompt },
+      }) + '\n';
+      child.stdin?.on('error', () => { /* close/error handler will surface it */ });
+      child.stdin?.end(payload, 'utf-8');
+    });
+  }
+}

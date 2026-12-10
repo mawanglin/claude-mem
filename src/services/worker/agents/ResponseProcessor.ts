@@ -498,7 +498,7 @@ function recordSkippedMediaEvents(dbManager: DatabaseManager, keys: TurnMediaEve
  * saying capture is paused while Codex is saving (#6372).
  */
 function releaseQuotaBreaker(session: ActiveSession): void {
-  if (session.currentProvider === 'codex') {
+  if (session.currentProvider === 'codex' || session.currentProvider === 'antigravity') {
     syncObserverHealthQuotaCooldown();
   } else if (session.currentProvider && !session.claudeAuthOverride) {
     clearQuotaCooldown(session.currentProvider, {

@@ -26,10 +26,11 @@ import { expandTilde, paths } from './paths.js';
 import { SettingsDefaultsManager } from './SettingsDefaultsManager.js';
 import { normalizePlatformSource } from './platform-source.js';
 import { currentSessionClaudeProfile } from './session-claude-profile.js';
+import { readAntigravityAccountEmail } from './antigravity-account.js';
 import type { SelectableProvider } from '../ui/provider-options.js';
 
 /** Apps whose sessions run only on their own account, by normalized platform source. */
-export type OwnAccountHost = 'claude' | 'codex' | 'gemini';
+export type OwnAccountHost = 'claude' | 'codex' | 'gemini' | 'antigravity';
 
 /**
  * The provider each app's own account is used through. Null: the app has no
@@ -39,12 +40,14 @@ export const OWN_ACCOUNT_PROVIDER: Record<OwnAccountHost, SelectableProvider | n
   claude: 'claude',
   codex: 'codex',
   gemini: null,
+  antigravity: 'antigravity',
 };
 
 export function ownAccountHostOf(platformSource: string | null | undefined): OwnAccountHost | null {
   const source = normalizePlatformSource(platformSource);
   if (source === 'claude' || source === 'codex') return source;
   if (source === 'gemini' || source === 'gemini-cli') return 'gemini';
+  if (source === 'antigravity-cli' || source === 'antigravity') return 'antigravity';
   return null;
 }
 
@@ -86,6 +89,20 @@ export function ownCodexHomeHeaderValue(
 ): string | undefined {
   if (host !== 'codex') return undefined;
   return env.CODEX_HOME?.trim() ?? '';
+}
+
+/**
+ * Sent by every Antigravity CLI hook request: the account email from the
+ * local Antigravity OAuth token (or empty string when unreadable on disk).
+ */
+export const ANTIGRAVITY_ACCOUNT_HEADER = 'x-claude-mem-antigravity-account';
+
+/** The header value this process sends: only an Antigravity CLI hook names an Antigravity account. */
+export function ownAntigravityAccountHeaderValue(
+  host: string | undefined = hookHost,
+): string | undefined {
+  if (host !== 'antigravity-cli' && host !== 'antigravity') return undefined;
+  return readAntigravityAccountEmail() ?? '';
 }
 
 // ── Worker side ────────────────────────────────────────────────────────────
@@ -147,12 +164,52 @@ export function runWithSessionCodexHome<T>(home: string | undefined, fn: () => T
   return home ? codexHomeStorage.run(home, fn) : fn();
 }
 
+const sessionAntigravityAccounts = new Map<string, string>();
+
+export function antigravityAccountFromHeaderValue(header: unknown): string | null {
+  const raw = Array.isArray(header) ? header[0] : header;
+  if (typeof raw !== 'string') return null;
+  const value = raw.trim();
+  if (value.length > 512) return null;
+  return value || readAntigravityAccountEmail() || 'default';
+}
+
+export function noteSessionAntigravityAccount(contentSessionId: unknown, headerValue: unknown): void {
+  if (typeof contentSessionId !== 'string' || contentSessionId === '') return;
+  const account = antigravityAccountFromHeaderValue(headerValue);
+  if (!account) return;
+  sessionAntigravityAccounts.delete(contentSessionId);
+  sessionAntigravityAccounts.set(contentSessionId, account);
+  if (sessionAntigravityAccounts.size > MAX_TRACKED_SESSIONS) {
+    const oldest = sessionAntigravityAccounts.keys().next().value;
+    if (oldest !== undefined) sessionAntigravityAccounts.delete(oldest);
+  }
+}
+
+export function sessionAntigravityAccountFor(contentSessionId: string | null | undefined): string | undefined {
+  return contentSessionId ? sessionAntigravityAccounts.get(contentSessionId) : undefined;
+}
+
+const antigravityAccountStorage = new AsyncLocalStorage<string>();
+
+export function currentSessionAntigravityAccount(): string | undefined {
+  return antigravityAccountStorage.getStore();
+}
+
+export function runWithSessionAntigravityAccount<T>(account: string | undefined, fn: () => T): T {
+  return account ? antigravityAccountStorage.run(account, fn) : fn();
+}
+
 /**
  * Whether the code running here belongs to an own-account session. Inside one,
  * nothing may stand in for the session's account.
  */
 export function inOwnAccountSession(): boolean {
-  return (currentSessionClaudeProfile() !== undefined || currentSessionCodexHome() !== undefined) && ownAccountOnly();
+  return (
+    currentSessionClaudeProfile() !== undefined
+    || currentSessionCodexHome() !== undefined
+    || currentSessionAntigravityAccount() !== undefined
+  ) && ownAccountOnly();
 }
 
 /**
@@ -168,5 +225,6 @@ export function ownAccountOnly(): boolean {
 
 export function resetSessionCodexHomesForTesting(): void {
   sessionCodexHomes.clear();
+  sessionAntigravityAccounts.clear();
   hookHost = undefined;
 }

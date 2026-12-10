@@ -37,6 +37,7 @@ import { isObserverCaptureEnabled } from '../shared/observer-capture.js';
 import { isPluginDisabledInCodexConfig } from '../shared/plugin-state.js';
 import { GROK_BUILD_PLATFORM_SOURCE } from '../shared/platform-source.js';
 import { setHookHostPlatform } from '../shared/session-account.js';
+import { CLAUDE_MEM_OBSERVER_SUBPROCESS_ENV } from '../shared/antigravity-account.js';
 
 export interface HookCommandOptions {
   skipExit?: boolean;
@@ -126,7 +127,8 @@ export async function hookCommand(rawPlatform: string, event: string, options: H
   // valid JSON.
   let hookDisabled: boolean;
   try {
-    hookDisabled = isToolHookDisabledByEnv(event)
+    hookDisabled = process.env[CLAUDE_MEM_OBSERVER_SUBPROCESS_ENV] === '1'
+      || isToolHookDisabledByEnv(event)
       // Codex runs these hooks from the user's hooks.json even with the plugin
       // switched off, so the plugin toggle is honoured here.
       || (platform === 'codex' && isPluginDisabledInCodexConfig())
