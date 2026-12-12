@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
 import {
@@ -246,6 +246,95 @@ describe('Antigravity native observer provider (fork: Cob)', () => {
         prompt: 'hello',
         timeoutMs: 10_000,
       })).rejects.toThrow(/not logged into Antigravity/);
+      await client.close();
+    });
+
+    it('cleans up temporary observer conversations after success, error, and timeout turns', async () => {
+      const dir = makeTempDir('agy-fake-clean-');
+      const cleanLog = join(dir, 'clean.log');
+      const fakeBin = join(dir, 'fake-agy-clean.sh');
+      writeFileSync(fakeBin, [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = "conversations" ] && [ "$2" = "clean" ]; then',
+        `  printf '%s|env=%s\\n' "$*" "$CLAUDE_MEM_OBSERVER_SUBPROCESS" >> '${cleanLog}'`,
+        '  exit 0',
+        'fi',
+        'read -r line',
+        'case "$line" in',
+        '  *MODE_OK*)',
+        '    printf \'{"event":"init","conversation_id":"conv-ok-1","init":{"model":"gemini-4-hydrogen-low"}}\\n\'',
+        '    printf \'{"event":"result","result":{"conversation_id":"conv-ok-1","status":"SUCCESS","response":"<observations></observations>"}}\\n\'',
+        '    ;;',
+        '  *MODE_ERR*)',
+        '    printf \'{"event":"init","conversation_id":"conv-err-2","init":{"model":"gemini-4-hydrogen-low"}}\\n\'',
+        '    printf \'{"event":"result","result":{"status":"ERROR","error":"boom"}}\\n\'',
+        '    exit 1',
+        '    ;;',
+        '  *MODE_TIMEOUT*)',
+        '    printf \'{"event":"init","conversation_id":"conv-timeout-3","init":{"model":"gemini-4-hydrogen-low"}}\\n\'',
+        '    sleep 5',
+        '    ;;',
+        'esac',
+      ].join('\n'));
+      chmodSync(fakeBin, 0o755);
+
+      const client = new AntigravityCliClient();
+      const ok = await client.runTurn({
+        agyPath: fakeBin,
+        model: 'gemini-4-hydrogen-low',
+        prompt: 'MODE_OK',
+        timeoutMs: 10_000,
+      });
+      expect(ok.content).toBe('<observations></observations>');
+
+      await expect(client.runTurn({
+        agyPath: fakeBin,
+        model: 'gemini-4-hydrogen-low',
+        prompt: 'MODE_ERR',
+        timeoutMs: 10_000,
+      })).rejects.toThrow(/boom/);
+
+      await expect(client.runTurn({
+        agyPath: fakeBin,
+        model: 'gemini-4-hydrogen-low',
+        prompt: 'MODE_TIMEOUT',
+        timeoutMs: 250,
+      })).rejects.toThrow(/timed out/);
+
+      await client.close();
+
+      const logged = readFileSync(cleanLog, 'utf-8');
+      expect(logged).toContain('conversations clean --yes');
+      expect(logged).toContain('conv-ok-1');
+      expect(logged).toContain('conv-err-2');
+      expect(logged).toContain('conv-timeout-3');
+      expect(logged).toContain('env=1');
+    });
+
+    it('never fails a successful turn when conversation cleanup exits non-zero', async () => {
+      const dir = makeTempDir('agy-fake-clean-fail-');
+      const fakeBin = join(dir, 'fake-agy-clean-fail.sh');
+      writeFileSync(fakeBin, [
+        '#!/usr/bin/env bash',
+        'if [ "$1" = "conversations" ] && [ "$2" = "clean" ]; then',
+        '  echo "clean failed" >&2',
+        '  exit 1',
+        'fi',
+        'read -r line',
+        'printf \'{"event":"init","conversation_id":"conv-clean-fail","init":{"model":"gemini-4-hydrogen-low"}}\\n\'',
+        'printf \'{"event":"result","result":{"conversation_id":"conv-clean-fail","status":"SUCCESS","response":"<observations></observations>"}}\\n\'',
+      ].join('\n'));
+      chmodSync(fakeBin, 0o755);
+
+      const client = new AntigravityCliClient();
+      const result = await client.runTurn({
+        agyPath: fakeBin,
+        model: 'gemini-4-hydrogen-low',
+        prompt: 'hello',
+        timeoutMs: 10_000,
+      });
+      expect(result.content).toBe('<observations></observations>');
+      await client.close();
     });
 
     it('hookCommand immediately no-ops when CLAUDE_MEM_OBSERVER_SUBPROCESS=1', async () => {

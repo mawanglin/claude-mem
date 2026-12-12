@@ -9,6 +9,7 @@ import {
   hasAntigravityLogin,
   readAntigravityAccountEmail,
 } from '../../shared/antigravity-account.js';
+import { logger } from '../../utils/logger.js';
 import type { ObserverUsageSample } from './observer-usage.js';
 
 export {
@@ -24,6 +25,8 @@ export const ANTIGRAVITY_MALFORMED_OUTPUT_CODE = 'antigravity_malformed_output';
 
 const MAX_STDERR_BYTES = 64 * 1024;
 const OBSERVER_CWD_NAME = 'claude-mem-agy-observer';
+const CLEANUP_TIMEOUT_MS = 15_000;
+const CLEANUP_BATCH_LIMIT = 32;
 
 export interface AntigravityTurnOptions {
   agyPath: string;
@@ -62,8 +65,24 @@ interface AntigravityStreamResultPayload {
 
 interface AntigravityStreamEvent {
   event?: string;
-  init?: { model?: string };
+  conversation_id?: string;
+  init?: { model?: string; conversation_id?: string };
+  step_update?: { conversation_id?: string };
   result?: AntigravityStreamResultPayload;
+}
+
+function normalizeConversationId(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.startsWith('-') || /\s/.test(trimmed)) return undefined;
+  return trimmed;
+}
+
+function extractConversationId(parsed: AntigravityStreamEvent): string | undefined {
+  return normalizeConversationId(parsed.conversation_id)
+    ?? normalizeConversationId(parsed.result?.conversation_id)
+    ?? normalizeConversationId(parsed.init?.conversation_id)
+    ?? normalizeConversationId(parsed.step_update?.conversation_id);
 }
 
 function ensureObserverCwd(): string {
@@ -96,14 +115,132 @@ function createCodedError(message: string, code: string): Error & { code: string
  * Spawns one isolated `agy` print-mode stream-json turn and collects its final
  * structured `result` event. Prompts flow over stdin so large observation
  * batches never hit command-line length limits or appear in process lists.
+ *
+ * `agy` currently persists every print-mode turn as a conversation on disk; to
+ * keep `/resume` and local storage clean, each turn's `conversation_id` is
+ * queued for serialized best-effort deletion via `agy conversations clean --yes`
+ * once the turn subprocess exits.
  */
 export class AntigravityCliClient {
   private readonly activeChildren = new Set<ChildProcess>();
+  private readonly pendingExits = new Set<Promise<void>>();
+  private readonly pendingCleanups = new Map<string, Set<string>>();
+  private cleanupChain: Promise<void> = Promise.resolve();
+  private cleanupScheduled = false;
 
   async close(): Promise<void> {
     const children = [...this.activeChildren];
     this.activeChildren.clear();
     await Promise.allSettled(children.map(child => this.terminateChild(child)));
+    if (this.pendingExits.size > 0) {
+      await Promise.allSettled([...this.pendingExits]);
+    }
+    await this.cleanupChain;
+  }
+
+  private enqueueConversationCleanup(agyPath: string, conversationId: string | undefined): void {
+    const id = normalizeConversationId(conversationId);
+    if (!id) return;
+    let ids = this.pendingCleanups.get(agyPath);
+    if (!ids) {
+      ids = new Set<string>();
+      this.pendingCleanups.set(agyPath, ids);
+    }
+    ids.add(id);
+    if (!this.cleanupScheduled) {
+      this.cleanupScheduled = true;
+      this.cleanupChain = this.cleanupChain.then(() => this.drainCleanups());
+    }
+  }
+
+  private async drainCleanups(): Promise<void> {
+    try {
+      while (this.pendingCleanups.size > 0) {
+        const nextEntry = this.pendingCleanups.entries().next().value as [string, Set<string>] | undefined;
+        if (!nextEntry) break;
+        const [agyPath, idSet] = nextEntry;
+        const batch: string[] = [];
+        for (const id of idSet) {
+          batch.push(id);
+          idSet.delete(id);
+          if (batch.length >= CLEANUP_BATCH_LIMIT) break;
+        }
+        if (idSet.size === 0) {
+          this.pendingCleanups.delete(agyPath);
+        }
+        if (batch.length > 0) {
+          await this.runCleanCommand(agyPath, batch);
+        }
+      }
+    } finally {
+      this.cleanupScheduled = false;
+      if (this.pendingCleanups.size > 0) {
+        this.cleanupScheduled = true;
+        this.cleanupChain = this.cleanupChain.then(() => this.drainCleanups());
+      }
+    }
+  }
+
+  private runCleanCommand(agyPath: string, ids: string[]): Promise<void> {
+    return new Promise<void>(resolve => {
+      let settled = false;
+      let stderrTail = '';
+      let child: ChildProcess;
+
+      try {
+        child = spawn(agyPath, ['conversations', 'clean', '--yes', ...ids], {
+          cwd: ensureObserverCwd(),
+          env: buildObserverChildEnv(),
+          stdio: ['ignore', 'ignore', 'pipe'],
+          windowsHide: true,
+        });
+      } catch (error) {
+        logger.debug('SDK', 'Failed to spawn Antigravity conversation cleanup', {
+          count: ids.length,
+          error: error instanceof Error ? error.message : String(error),
+        });
+        resolve();
+        return;
+      }
+
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve();
+      };
+
+      const timer = setTimeout(() => {
+        void this.terminateChild(child);
+        logger.debug('SDK', 'Antigravity conversation cleanup timed out', { count: ids.length });
+        done();
+      }, CLEANUP_TIMEOUT_MS);
+      timer.unref();
+
+      child.stderr?.setEncoding('utf-8');
+      child.stderr?.on('data', (chunk: string) => {
+        stderrTail = appendBoundedTail(stderrTail, chunk);
+      });
+
+      child.on('error', (error: NodeJS.ErrnoException) => {
+        logger.debug('SDK', 'Antigravity conversation cleanup error', {
+          count: ids.length,
+          error: error.message,
+        });
+        done();
+      });
+
+      child.on('close', code => {
+        if (code !== 0) {
+          logger.debug('SDK', 'Antigravity conversation cleanup exited non-zero', {
+            count: ids.length,
+            code,
+            stderr: stderrTail.trim().slice(0, 300),
+          });
+        }
+        done();
+      });
+    });
   }
 
   private async terminateChild(child: ChildProcess): Promise<void> {
@@ -163,6 +300,7 @@ export class AntigravityCliClient {
       let stdoutBuf = '';
       let stderrTail = '';
       let initModel: string | undefined;
+      let conversationId: string | undefined;
       let finalResult: AntigravityStreamResultPayload | undefined;
       let timedOut = false;
 
@@ -173,6 +311,13 @@ export class AntigravityCliClient {
         windowsHide: true,
       });
       this.activeChildren.add(child);
+      let resolveExit!: () => void;
+      const exitPromise = new Promise<void>(res => { resolveExit = res; });
+      this.pendingExits.add(exitPromise);
+      const markExited = () => {
+        this.pendingExits.delete(exitPromise);
+        resolveExit();
+      };
 
       const finish = (fn: () => void) => {
         if (settled) return;
@@ -207,6 +352,10 @@ export class AntigravityCliClient {
         if (!trimmed.startsWith('{')) return;
         try {
           const parsed = JSON.parse(trimmed) as AntigravityStreamEvent;
+          const foundId = extractConversationId(parsed);
+          if (foundId) {
+            conversationId = foundId;
+          }
           if (parsed.event === 'init' && typeof parsed.init?.model === 'string' && parsed.init.model.trim()) {
             initModel = parsed.init.model.trim();
           } else if (parsed.event === 'result' && parsed.result && typeof parsed.result === 'object') {
@@ -234,6 +383,7 @@ export class AntigravityCliClient {
       });
 
       child.on('error', (error: NodeJS.ErrnoException) => {
+        markExited();
         const err = error.code === 'ENOENT'
           ? createCodedError(`Antigravity CLI executable not found (${agyPath}): ${error.message}`, 'ENOENT')
           : error;
@@ -242,6 +392,8 @@ export class AntigravityCliClient {
 
       child.on('close', (code, exitSignal) => {
         if (stdoutBuf.trim()) processLine(stdoutBuf);
+        this.enqueueConversationCleanup(agyPath, conversationId);
+        markExited();
         if (settled || timedOut) return;
 
         if (finalResult) {
