@@ -300,10 +300,50 @@ describe('antigravityCliAdapter - formatOutput (strict protojson stdout)', () =>
     expect(antigravityCliAdapter.formatOutput({ continue: true, suppressOutput: true })).toEqual({});
   });
 
-  it('emits injectSteps for a context-injection result and strips ANSI', () => {
+  it('emits systemMessage injectSteps for SessionStart with inline user_markdown when systemMessage is set and strips ANSI', () => {
     expect(antigravityCliAdapter.formatOutput({
       hookSpecificOutput: { hookEventName: 'SessionStart', additionalContext: '\u001b[31mpast context\u001b[0m' },
-    })).toEqual({ injectSteps: [{ ephemeralMessage: 'past context' }] });
+      systemMessage: '\u001b[32mMemory Banner\u001b[0m\n\nView Observations Live @ http://127.0.0.1:37700',
+    })).toEqual({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: 'past context',
+            metadata: { user_markdown: 'Memory Banner\n\nView Observations Live @ http://127.0.0.1:37700' },
+          },
+        },
+      ],
+    });
+  });
+
+  it('omits user_markdown for PreInvocation context so per-turn hooks do not spam the UI', () => {
+    expect(antigravityCliAdapter.formatOutput({
+      hookSpecificOutput: { hookEventName: 'PreInvocation', additionalContext: 'file context' },
+      systemMessage: 'should not render inline',
+    })).toEqual({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: 'file context',
+          },
+        },
+      ],
+    });
+  });
+
+  it('renders notice-only systemMessage via user_markdown with empty model systemMessage', () => {
+    expect(antigravityCliAdapter.formatOutput({
+      systemMessage: 'worker unreachable',
+    })).toEqual({
+      injectSteps: [
+        {
+          systemMessage: {
+            systemMessage: '',
+            metadata: { user_markdown: 'worker unreachable' },
+          },
+        },
+      ],
+    });
   });
 
   it('emits a deny decision when the result blocks', () => {

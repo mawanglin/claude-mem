@@ -135,6 +135,49 @@ export function sessionStartBannerFooter(viewerUrl: string, timelineRowCount: nu
 }
 
 /**
+ * Fork (Cob): compact user-visible SessionStart banner for Codex.
+ * Repeating the full timeline in systemMessage can push stdout past Codex's
+ * hook-output limit and make Codex discard the entire payload (including
+ * additionalContext). Keep only the newest few rows under a tight char cap so
+ * startup stays informative without risking payload eviction.
+ */
+export const CODEX_BANNER_MAX_ROWS = 5;
+export const CODEX_BANNER_MAX_CHARS = 1_200;
+
+export function composeCodexSessionStartSystemMessage(
+  modelContext: string,
+  viewerUrl: string,
+  userNotice: string | null,
+  maxRows: number = CODEX_BANNER_MAX_ROWS,
+  maxChars: number = CODEX_BANNER_MAX_CHARS,
+): string | undefined {
+  const trimmed = modelContext.trim();
+  if (!trimmed) return userNotice ?? undefined;
+  const rows = trimmed
+    .split('\n')
+    .map(line => line.replace(ANSI_ESCAPE, '').trimEnd())
+    .filter(line => PLAIN_TIMELINE_ROW.test(line));
+  if (rows.length === 0) return userNotice ?? undefined;
+
+  const recentRows = rows.slice(-maxRows);
+  const header = `[claude-mem] Loaded ${rows.length} memory ${rows.length === 1 ? 'entry' : 'entries'} (showing latest ${recentRows.length}):`;
+  const footer = sessionStartBannerFooter(viewerUrl, rows.length);
+  const top = userNotice ? `${userNotice}\n\n${header}` : header;
+
+  const kept: string[] = [];
+  const budget = maxChars - top.length - footer.length - 4;
+  let used = 0;
+  for (let i = recentRows.length - 1; i >= 0; i--) {
+    const row = recentRows[i];
+    const extra = kept.length === 0 ? row.length : row.length + 1;
+    if (used + extra > budget) break;
+    kept.unshift(row);
+    used += extra;
+  }
+  return kept.length > 0 ? `${top}\n${kept.join('\n')}\n\n${footer}` : `${top}\n\n${footer}`;
+}
+
+/**
  * The user-visible SessionStart `systemMessage`: any worker-outage or first-use
  * telemetry notice and the header lines, the terminal preview, then a
  * blank line and the closing viewer line with the count of rows shown. Claude
@@ -830,15 +873,19 @@ export const contextHandler: EventHandler = {
         input.sessionId,
         sessionStartCardText(displayContent, sessionStartBannerHeader(trialDaysLine, null, settings.CLAUDE_MEM_PRO_PLAN)),
       );
+    const codexCompactBanner = input.platform === 'codex'
+      && settings.CLAUDE_MEM_CONTEXT_SHOW_TERMINAL_OUTPUT === 'true';
     const systemMessage = cardDrawsBanner
       ? composeSessionStartCardSystemMessage(displayContent, viewerUrl, notice, teamBrainDiscoveryLine, coloredPreview)
-      : composeSessionStartSystemMessage(
-        showsBanner ? displayContent : null,
-        sessionStartBannerHeader(trialDaysLine, teamBrainDiscoveryLine, settings.CLAUDE_MEM_PRO_PLAN),
-        viewerUrl,
-        notice,
-        coloredPreview,
-      );
+      : codexCompactBanner
+        ? composeCodexSessionStartSystemMessage(additionalContext, viewerUrl, notice)
+        : composeSessionStartSystemMessage(
+          showsBanner ? displayContent : null,
+          sessionStartBannerHeader(trialDaysLine, teamBrainDiscoveryLine, settings.CLAUDE_MEM_PRO_PLAN),
+          viewerUrl,
+          notice,
+          coloredPreview,
+        );
 
     return {
       hookSpecificOutput: {

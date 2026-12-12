@@ -272,10 +272,10 @@ export const antigravityCliAdapter: PlatformAdapter = {
   // Antigravity deserializes hook stdout with strict protojson: unknown fields
   // (continue / suppressOutput / systemMessage / hookSpecificOutput) make it
   // discard the whole payload (issue #4057). Emit ONLY fields agy understands:
-  //   - SessionStart   → { "injectSteps": [ ... ] } (startup context injection, issue #4911)
-  //   - PreInvocation  → { "injectSteps": [ ... ] } (file-context for files the
-  //                       previous tool step read, or semantic context on a new
-  //                       turn when CLAUDE_MEM_SEMANTIC_INJECT is on; else {})
+  //   - SessionStart   → { "injectSteps": [{ "systemMessage": { "systemMessage": ..., "metadata": { "user_markdown": ... } } }] }
+  //                      (model reads systemMessage; UI renders metadata.user_markdown inline)
+  //   - PreInvocation  → { "injectSteps": [{ "systemMessage": { "systemMessage": ... } }] }
+  //                      (model-only context for file-context / semantic inject; no UI spam)
   //   - PostToolUse / PostInvocation / Stop → {}
   formatOutput(result) {
     const r = result ?? {};
@@ -284,13 +284,33 @@ export const antigravityCliAdapter: PlatformAdapter = {
       return { decision: 'deny', reason: r.reason ?? 'Denied by hook' };
     }
 
-    // Context injection (SessionStart / PreInvocation) surfaces as additionalContext /
-    // systemMessage on the result. Antigravity injects it via injectSteps.
-    const additionalContext = r.hookSpecificOutput?.additionalContext ?? r.systemMessage;
-    if (additionalContext) {
-      const ansiRegex = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g;
-      const cleanMessage = (additionalContext as string).replace(ansiRegex, '');
-      return { injectSteps: [{ ephemeralMessage: cleanMessage }] };
+    const ansiRegex = /[\u001b\u009b][[()#;?]*(?:[0-9]{1,4}(?:;[0-9]{0,4})*)?[0-9A-ORZcf-nqry=><]/g;
+    const stripAnsi = (text: string) => text.replace(ansiRegex, '');
+
+    const modelContext = typeof r.hookSpecificOutput?.additionalContext === 'string'
+      ? stripAnsi(r.hookSpecificOutput.additionalContext)
+      : '';
+    const userBanner = typeof r.systemMessage === 'string'
+      ? stripAnsi(r.systemMessage)
+      : '';
+    const isSessionStart = r.hookSpecificOutput?.hookEventName === 'SessionStart';
+
+    if (modelContext || userBanner) {
+      // Fork (Cob): use agy's current systemMessage step schema instead of the
+      // deprecated ephemeralMessage (which agy hides from the UI). Attach
+      // metadata.user_markdown only on SessionStart (or notice-only results)
+      // so the startup memory banner renders inline without spamming PreInvocation.
+      const userMarkdown = (isSessionStart || !modelContext) && userBanner ? userBanner : undefined;
+      return {
+        injectSteps: [
+          {
+            systemMessage: {
+              systemMessage: modelContext,
+              ...(userMarkdown ? { metadata: { user_markdown: userMarkdown } } : {}),
+            },
+          },
+        ],
+      };
     }
 
     return {};

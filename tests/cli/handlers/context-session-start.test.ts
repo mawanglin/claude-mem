@@ -759,6 +759,32 @@ describe('contextHandler SessionStart path', () => {
     }
   });
 
+  it('emits a bounded compact terminal summary banner for Codex without a second worker request', async () => {
+    calls.length = 0;
+    showTerminalOutput = true;
+    const rows = Array.from({ length: 12 }, (_, idx) => `${1000 + idx} 1:0${idx % 10}a ✓ Memory observation entry number ${idx + 1}`);
+    workerContext = `### Dec 13, 2026\n${rows.join('\n')}`;
+    try {
+      const { contextHandler, CODEX_BANNER_MAX_CHARS } = await import('../../../src/cli/handlers/context.js');
+      const result = await contextHandler.execute({
+        sessionId: 'codex-compact-banner',
+        cwd: '/tmp/repo',
+        platform: 'codex',
+      });
+
+      expect(calls).toHaveLength(1);
+      expect(result.hookSpecificOutput?.additionalContext).toBe(workerContext);
+      expect(result.systemMessage).toBeDefined();
+      expect(result.systemMessage!.length).toBeLessThanOrEqual(CODEX_BANNER_MAX_CHARS);
+      expect(result.systemMessage).toContain('Loaded 12 memory entries (showing latest 5):');
+      expect(result.systemMessage).toContain('1011 1:01a ✓ Memory observation entry number 12');
+      expect(result.systemMessage).not.toContain('1000 1:00a ✓ Memory observation entry number 1\n');
+      expect(result.systemMessage).toContain('View Observations Live @');
+    } finally {
+      showTerminalOutput = false;
+    }
+  });
+
   describe('session-start card (the hooks module named a file for the banner)', () => {
     const timeline = '\x1b[2mAccess Claude-Mem Rules + Tools: ~/.claude-mem/RULES-AND-TOOLS.md\x1b[0m\n\n'
       + '  \x1b[2m#101\x1b[0m  11:55a  first row\n  \x1b[2m#102\x1b[0m          newest row';
