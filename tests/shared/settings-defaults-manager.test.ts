@@ -122,6 +122,16 @@ describe('SettingsDefaultsManager', () => {
     }
   });
 
+  it('persists the explicit worker port on a fresh install', () => {
+    process.env.CLAUDE_MEM_WORKER_PORT = '43872';
+
+    SettingsDefaultsManager.loadFromFile(settingsPath);
+
+    const saved = JSON.parse(readFileSync(settingsPath, 'utf8'));
+    expect(saved.CLAUDE_MEM_WORKER_PORT).toBe('43872');
+    expect(saved.CLAUDE_MEM_QUEUE_REDIS_PREFIX).toBe('claude_mem_43872');
+  });
+
   describe('loadFromFile', () => {
     describe('file does not exist', () => {
       it('should create file with defaults when file does not exist', () => {
@@ -1304,6 +1314,16 @@ describe('SettingsDefaultsManager', () => {
       const defaults = SettingsDefaultsManager.getAllDefaults();
 
       for (const key of SETTING_KEYS) expect(typeof defaults[key]).toBe('string');
+    });
+
+    it('keeps the openclaw installer copies of the Gemini default in sync', () => {
+      const installer = readFileSync(new URL('../../openclaw/install.sh', import.meta.url), 'utf-8');
+      const installerModels = [
+        ...installer.matchAll(/CLAUDE_MEM_GEMINI_MODEL(?::| =) '([^']+)'/g),
+        ...installer.matchAll(/provider_display="Gemini \(([^)]+)\)"/g),
+      ].map((match) => match[1]);
+      const current = SettingsDefaultsManager.getAllDefaults().CLAUDE_MEM_GEMINI_MODEL;
+      expect(installerModels).toEqual([current, current, current]);
     });
 
     // #2753 — new key: empty by default (fall through to

@@ -17,6 +17,7 @@ import { updateCursorContextForProject } from '../../integrations/CursorHooksIns
 import { updateGrokContextForProject } from '../../integrations/GrokBuildRules.js';
 import { notifyTelegram } from '../../integrations/TelegramNotifier.js';
 import { notifyNotion } from '../../integrations/NotionExporter.js';
+import { notifyHindsight } from '../../integrations/HindsightExporter.js';
 import { notifyGrokBotAwareness } from '../../integrations/GrokBotAwarenessPusher.js';
 import { notifyGrokBotBrainbeat } from '../../integrations/GrokBotBrainbeat.js';
 import { notifyGrokBotIndex } from '../../integrations/GrokBotIndexWriter.js';
@@ -33,6 +34,7 @@ import { OBSERVER_TEXT_RATE_LIMIT_ABORT_REASON } from '../session/abort-reason.j
 import { clearRejectedOutput, recordRejectedOutput } from '../session/OutputRecovery.js';
 import { SettingsDefaultsManager } from '../../../shared/SettingsDefaultsManager.js';
 import { USER_SETTINGS_PATH } from '../../../shared/paths.js';
+import { sessionObserverProfileKey } from '../../../shared/observer-account.js';
 import type { ActiveSession, PendingMessage, PendingMessageWithId } from '../../worker-types.js';
 import type { DatabaseManager } from '../DatabaseManager.js';
 import type { SessionManager } from '../SessionManager.js';
@@ -501,9 +503,12 @@ function releaseQuotaBreaker(session: ActiveSession): void {
   if (session.currentProvider === 'codex' || session.currentProvider === 'antigravity') {
     syncObserverHealthQuotaCooldown();
   } else if (session.currentProvider && !session.claudeAuthOverride) {
+    // #6996: undefined unless CLAUDE_MEM_OBSERVER_ACCOUNT=session.
+    const claudeProfile = sessionObserverProfileKey(session);
     clearQuotaCooldown(session.currentProvider, {
       ...(session.observerModel ? { sessionModel: session.observerModel } : {}),
       ...(session.observerProvider ? { sessionProvider: session.observerProvider } : {}),
+      ...(claudeProfile ? { claudeProfile } : {}),
     });
   }
 }
@@ -1406,6 +1411,16 @@ export async function processAgentResponse(
   // Optional Notion export (off unless CLAUDE_MEM_NOTION_ENABLED). Queues and
   // returns; the upserts run in the background and never fail capture.
   notifyNotion({
+    observations: fresh.observations,
+    observationIds: fresh.observationIds,
+    project: context.project,
+    memorySessionId: registeredMemorySessionId,
+    createdAtEpoch: result.createdAtEpoch,
+  });
+
+  // Optional Hindsight export (off unless CLAUDE_MEM_HINDSIGHT_ENABLED). Queues
+  // and returns; the retains run in the background and never fail capture.
+  notifyHindsight({
     observations: fresh.observations,
     observationIds: fresh.observationIds,
     project: context.project,
